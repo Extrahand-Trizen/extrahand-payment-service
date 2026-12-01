@@ -687,14 +687,19 @@ export const resolvePaymentEnvironmentForPayment = async (
   ) {
     return normalizePaymentEnvironment(escrowPaymentEnvironment);
   }
-  if (orderId || paymentId) {
-    const order = orderId
-      ? await findPaymentOrderEnvironment(orderId)
-      : await prisma.transaction.findFirst({
-          where: { razorpayPaymentId: paymentId },
-          select: { razorpayOrderId: true },
-        }).then((tx) => tx ? findPaymentOrderEnvironment(tx.razorpayOrderId) : null);
+  if (orderId) {
+    const order = await findPaymentOrderEnvironment(orderId);
     if (order?.paymentEnvironment) return normalizePaymentEnvironment(order.paymentEnvironment);
+  }
+  if (paymentId) {
+    const transaction = await prisma.transaction.findFirst({
+      where: { razorpayPaymentId: paymentId },
+      select: { razorpayOrderId: true },
+    });
+    if (transaction?.razorpayOrderId) {
+      const order = await findPaymentOrderEnvironment(transaction.razorpayOrderId);
+      if (order?.paymentEnvironment) return normalizePaymentEnvironment(order.paymentEnvironment);
+    }
   }
   return getCurrentPaymentEnvironment() || 'live';
 };

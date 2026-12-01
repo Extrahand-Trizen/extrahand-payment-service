@@ -31,6 +31,16 @@ export const paymentKeys: Record<PaymentEnvironment, string> = {
   test: testKeyId,
 };
 
+export function assertPaymentKeyIdMatchesEnvironment(
+  environment: PaymentEnvironment,
+  keyId: string,
+): void {
+  const expectedPrefix = environment === 'test' ? 'rzp_test_' : 'rzp_live_';
+  if (!keyId.startsWith(expectedPrefix)) {
+    throw new Error(`Razorpay ${environment} key ID must start with "${expectedPrefix}"`);
+  }
+}
+
 export async function resolvePaymentEnvironment(uid?: string | null): Promise<PaymentEnvironment> {
   const normalizedUid = uid?.trim();
   const uidPresent = !!normalizedUid;
@@ -63,6 +73,7 @@ export async function resolvePaymentEnvironment(uid?: string | null): Promise<Pa
 export function getPaymentClient(environment: PaymentEnvironment): Razorpay {
   const client = paymentClients[environment];
   if (!client) throw new Error(`Razorpay ${environment} credentials are not configured`);
+  assertPaymentKeyIdMatchesEnvironment(environment, paymentKeys[environment]);
   return client;
 }
 

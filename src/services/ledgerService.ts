@@ -161,12 +161,19 @@ export async function getEscrowBalance(escrowId: string): Promise<{
   try {
     // Use aggregation to sum all amounts for this escrow
     // This is more reliable than getting the latest entry, as it handles concurrent operations
-    const result = await prisma.ledger.aggregate({
-      where: { escrowId },
-      _sum: {
-        amount: true,
-      },
-    });
+    const [result, latestEntry] = await Promise.all([
+      prisma.ledger.aggregate({
+        where: { escrowId },
+        _sum: {
+          amount: true,
+        },
+      }),
+      prisma.ledger.findFirst({
+        where: { escrowId },
+        orderBy: { createdAt: 'desc' },
+        select: { balanceAfter: true },
+      }),
+    ]);
 
     // If no entries exist, return 0
     if (!result._sum.amount) {
@@ -177,14 +184,6 @@ export async function getEscrowBalance(escrowId: string): Promise<{
     // Note: This assumes the initial escrow entry sets the balance correctly
     // For absolute accuracy, we could also get the latest entry's balanceAfter as a fallback
     const sumBalance = result._sum.amount;
-
-    // Double-check: Get the latest entry's balanceAfter as a cross-reference
-    // This helps catch any inconsistencies
-    const latestEntry = await prisma.ledger.findFirst({
-      where: { escrowId },
-      orderBy: { createdAt: 'desc' },
-      select: { balanceAfter: true },
-    });
 
     // If latest entry exists and matches sum (within rounding tolerance), use it
     // Otherwise, log a warning and use the sum

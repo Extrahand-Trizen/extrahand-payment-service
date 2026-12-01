@@ -1995,6 +1995,10 @@ export async function updateEscrowOnPaymentCapture(
       razorpayPaymentId.trim().length > 0 &&
       razorpayPaymentId !== 'unknown';
 
+    const captureBalancePromise =
+      paymentStatus === 'captured'
+        ? getEscrowBalance(postgresEscrow.id)
+        : undefined;
     let paymentTransaction: { id: string } | null = null;
     if (shouldPersistTransaction) {
       const paymentMethod =
@@ -2028,6 +2032,21 @@ export async function updateEscrowOnPaymentCapture(
       });
     }
 
+    let capturedBookingCallbackError: unknown;
+    let capturedBookingCallbackPromise: Promise<void> | undefined;
+    const capturedBookingOrderId =
+      paymentStatus === 'captured' ? resolveEscrowBookingOrderId(postgresEscrow) : null;
+    if (capturedBookingOrderId) {
+      capturedBookingCallbackPromise = enqueueBookNowPaymentCapturedCallback({
+        bookingOrderId: capturedBookingOrderId,
+        escrowId: postgresEscrow.escrowId,
+        razorpayOrderId,
+        taskId: postgresEscrow.taskId,
+      }).catch((error: unknown) => {
+        capturedBookingCallbackError = error;
+      });
+    }
+
     // Create ledger entry for payment capture
     if (paymentStatus === 'captured') {
       const couponRedemptionId = readCouponRedemptionIdFromEscrow(updatedEscrow);
@@ -2040,7 +2059,10 @@ export async function updateEscrowOnPaymentCapture(
       }
 
       // Get current balance (using Postgres escrow ID)
-      const balanceResult = await getEscrowBalance(postgresEscrow.id);
+      const balanceResult = await captureBalancePromise;
+      if (!balanceResult) {
+        throw new Error('Could not calculate the escrow balance for payment capture');
+      }
       const currentBalance = balanceResult.balance || new Prisma.Decimal('0.00');
 
       // Create ledger entry for payment capture
@@ -2174,15 +2196,10 @@ export async function updateEscrowOnPaymentCapture(
         }).catch(() => undefined);
       }
 
-        const capturedBookingOrderId = resolveEscrowBookingOrderId(postgresEscrow);
-        if (capturedBookingOrderId) {
-          await enqueueBookNowPaymentCapturedCallback({
-            bookingOrderId: capturedBookingOrderId,
-            escrowId: postgresEscrow.escrowId,
-            razorpayOrderId,
-            taskId: postgresEscrow.taskId,
-          });
-        }
+      if (capturedBookingCallbackPromise) {
+        await capturedBookingCallbackPromise;
+        if (capturedBookingCallbackError) throw capturedBookingCallbackError;
+      }
 
       const escrowMetadata = (postgresEscrow.metadata || {}) as Record<string, unknown>;
       const recurringVisitId =

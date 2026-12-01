@@ -2,10 +2,13 @@ import { Response, Request } from 'express';
 import {
   createEscrow,
   createBookingEscrow,
+  createBookingEscrowFromCapturedPayment,
+  verifyCapturedBookingPayment,
   attachPerformerToEscrow,
   resetPerformerOnEscrow,
   reassignRecurringVisitEscrow,
   linkRealTaskIdToBookingEscrow,
+  linkExistingOperationsBookingEscrow,
   getEscrowStatus,
   getEscrowByTaskId,
   getEscrowByTaskIdAndVisitId,
@@ -277,6 +280,88 @@ export class EscrowController {
     });
   }
 
+  static async createBookingEscrowFromCapturedPayment(req: Request, res: Response): Promise<void> {
+    if (String(req.headers['x-service-name'] || '') !== 'task-service') {
+      throw new ForbiddenError('Captured booking payments can only be linked by task service');
+    }
+    const {
+      taskId,
+      bookingOrderId,
+      posterUid,
+      amount,
+      taskAmount,
+      taskCategory,
+      metadata,
+      razorpayPaymentId,
+      expectedCustomerEmail,
+      expectedCustomerPhone,
+    } = req.body || {};
+    if (!taskId || !bookingOrderId || !posterUid || !razorpayPaymentId) {
+      throw new BadRequestError(
+        'taskId, bookingOrderId, posterUid, and razorpayPaymentId are required',
+      );
+    }
+
+    const result = await createBookingEscrowFromCapturedPayment({
+      taskId: String(taskId),
+      bookingOrderId: String(bookingOrderId),
+      posterUid: String(posterUid),
+      amount: Number(amount),
+      taskAmount: Number.isFinite(Number(taskAmount)) ? Number(taskAmount) : undefined,
+      taskCategory: taskCategory ? String(taskCategory) : undefined,
+      metadata:
+        metadata && typeof metadata === 'object' && !Array.isArray(metadata)
+          ? metadata
+          : undefined,
+      razorpayPaymentId: String(razorpayPaymentId),
+      expectedCustomerEmail: expectedCustomerEmail ? String(expectedCustomerEmail) : undefined,
+      expectedCustomerPhone: expectedCustomerPhone ? String(expectedCustomerPhone) : undefined,
+    });
+    if (!result.success) {
+      throw new BadRequestError(result.error || 'Failed to link captured payment');
+    }
+
+    res.status(201).json({
+      success: true,
+      escrow: result.escrow,
+      payment: result.payment
+        ? {
+            id: result.payment.id,
+            orderId: result.payment.order_id,
+            status: result.payment.status,
+            amount: result.payment.amount,
+            currency: result.payment.currency,
+          }
+        : undefined,
+    });
+  }
+
+  static async verifyCapturedBookingPayment(req: Request, res: Response): Promise<void> {
+    if (String(req.headers['x-service-name'] || '') !== 'task-service') {
+      throw new ForbiddenError('Captured booking payments can only be verified by task service');
+    }
+    const {
+      bookingOrderId,
+      posterUid,
+      amount,
+      razorpayPaymentId,
+      expectedCustomerEmail,
+      expectedCustomerPhone,
+    } = req.body || {};
+    const result = await verifyCapturedBookingPayment({
+      bookingOrderId: String(bookingOrderId || ''),
+      posterUid: String(posterUid || ''),
+      amount: Number(amount),
+      razorpayPaymentId: String(razorpayPaymentId || ''),
+      expectedCustomerEmail: expectedCustomerEmail ? String(expectedCustomerEmail) : undefined,
+      expectedCustomerPhone: expectedCustomerPhone ? String(expectedCustomerPhone) : undefined,
+    });
+    if (!result.success) {
+      throw new BadRequestError(result.error || 'Payment verification failed');
+    }
+    res.json({ success: true, payment: result.payment });
+  }
+
   /**
    * PATCH /api/v1/escrow/:escrowId/attach-performer
    */
@@ -371,6 +456,47 @@ export class EscrowController {
       success: true,
       escrow: result.escrow,
     });
+  }
+
+  /**
+   * PATCH /api/v1/escrow/:escrowId/link-operations-booking
+   * Link an existing captured Payins escrow to an operations booking.
+   */
+  static async linkOperationsBookingEscrow(req: Request, res: Response): Promise<void> {
+    const { escrowId } = req.params;
+    const {
+      bookingOrderId,
+      posterUid,
+      amount,
+      taskId,
+      lineItemTaskIds,
+    } = req.body;
+
+    if (
+      typeof bookingOrderId !== 'string' ||
+      typeof posterUid !== 'string' ||
+      typeof amount !== 'number' ||
+      typeof taskId !== 'string'
+    ) {
+      throw new BadRequestError(
+        'bookingOrderId, posterUid, amount, and taskId are required',
+      );
+    }
+
+    const result = await linkExistingOperationsBookingEscrow({
+      escrowId,
+      bookingOrderId,
+      posterUid,
+      amount,
+      taskId,
+      lineItemTaskIds,
+    });
+
+    if (!result.success) {
+      throw new BadRequestError(result.error || 'Failed to link escrow to booking');
+    }
+
+    res.json({ success: true, escrow: result.escrow });
   }
 
   /**

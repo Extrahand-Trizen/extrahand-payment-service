@@ -27,6 +27,22 @@ router.post(
   withPaymentDatabaseForUser(asyncHandler(EscrowController.createBookingEscrow), requestUserId),
 );
 
+router.post(
+  '/verify-captured-booking-payment',
+  withPaymentDatabaseForUser(
+    asyncHandler(EscrowController.verifyCapturedBookingPayment),
+    requestUserId,
+  ),
+);
+
+router.post(
+  '/create-booking-from-captured-payment',
+  withPaymentDatabaseForUser(
+    asyncHandler(EscrowController.createBookingEscrowFromCapturedPayment),
+    requestUserId,
+  ),
+);
+
 router.patch(
   '/:escrowId/attach-performer',
   withPaymentDatabaseForExistingPayment(asyncHandler(EscrowController.attachPerformer)),
@@ -45,6 +61,13 @@ router.patch(
 router.patch(
   '/:escrowId/link-task',
   withPaymentDatabaseForExistingPayment(asyncHandler(EscrowController.linkTask)),
+);
+
+router.patch(
+  '/:escrowId/link-operations-booking',
+  withPaymentDatabaseForExistingPayment(
+    asyncHandler(EscrowController.linkOperationsBookingEscrow),
+  ),
 );
 
 /**

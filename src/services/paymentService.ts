@@ -11,7 +11,7 @@ import {
 } from '../config/paymentEnvironment';
 import { normalizePaymentEnvironment } from '../config/paymentEnvironment';
 import logger from '../config/logger';
-import { prisma } from '../config/prisma';
+import { getCurrentPaymentEnvironment, prisma } from '../config/prisma';
 import { isPostgresConnected } from '../config/database';
 import { buildRazorpayOrderNotes } from '../utils/paymentSanitizer';
 import {
@@ -696,7 +696,7 @@ export const resolvePaymentEnvironmentForPayment = async (
         }).then((tx) => tx ? findPaymentOrderEnvironment(tx.razorpayOrderId) : null);
     if (order?.paymentEnvironment) return normalizePaymentEnvironment(order.paymentEnvironment);
   }
-  return 'live';
+  return getCurrentPaymentEnvironment() || 'live';
 };
 
 export const createRefundAmountPaise = async (
@@ -718,7 +718,14 @@ export const createRefundAmountPaise = async (
     logger.info('Refund created (paise)', { refundId: refund.id, paymentId, amountPaise: paise });
     return { success: true as const, refund };
   } catch (error: any) {
-    logger.error('Error creating refund:', error);
+    logger.error('Error creating refund:', {
+      paymentEnvironment,
+      errorCode:
+        error?.error?.code ||
+        error?.response?.data?.error?.code ||
+        error?.code,
+      error: getRefundErrorMessage(error),
+    });
     return { success: false as const, error: getRefundErrorMessage(error) };
   }
 };

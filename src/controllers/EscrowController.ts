@@ -468,7 +468,7 @@ export class EscrowController {
 
   /**
    * PATCH /api/v1/escrow/:escrowId/link-operations-booking
-   * Link an existing captured Payins escrow to an operations booking.
+   * Link an existing Payins escrow to an operations booking.
    */
   static async linkOperationsBookingEscrow(req: Request, res: Response): Promise<void> {
     const { escrowId } = req.params;
@@ -477,6 +477,9 @@ export class EscrowController {
       posterUid,
       amount,
       taskId,
+      linkedByAdminId,
+      expectedCurrentBookingOrderId,
+      expectedCurrentTaskId,
       lineItemTaskIds,
     } = req.body;
 
@@ -484,10 +487,17 @@ export class EscrowController {
       typeof bookingOrderId !== 'string' ||
       typeof posterUid !== 'string' ||
       typeof amount !== 'number' ||
-      typeof taskId !== 'string'
+      typeof taskId !== 'string' ||
+      typeof linkedByAdminId !== 'string' ||
+      !linkedByAdminId.trim() ||
+      (expectedCurrentBookingOrderId !== undefined &&
+        expectedCurrentBookingOrderId !== null &&
+        typeof expectedCurrentBookingOrderId !== 'string') ||
+      (expectedCurrentTaskId !== undefined &&
+        typeof expectedCurrentTaskId !== 'string')
     ) {
       throw new BadRequestError(
-        'bookingOrderId, posterUid, amount, and taskId are required',
+        'bookingOrderId, posterUid, amount, taskId, and linkedByAdminId are required',
       );
     }
 
@@ -497,6 +507,9 @@ export class EscrowController {
       posterUid,
       amount,
       taskId,
+      linkedByAdminId,
+      expectedCurrentBookingOrderId,
+      expectedCurrentTaskId,
       lineItemTaskIds,
     });
 
@@ -504,7 +517,11 @@ export class EscrowController {
       throw new BadRequestError(result.error || 'Failed to link escrow to booking');
     }
 
-    res.json({ success: true, escrow: result.escrow });
+    res.json({
+      success: true,
+      escrow: result.escrow,
+      reassignedFromBookingOrderId: result.reassignedFromBookingOrderId,
+    });
   }
 
   /**

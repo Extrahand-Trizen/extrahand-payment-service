@@ -2,6 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   getOperationsBookingEscrowLinkError,
+  getOperationsBookingPendingEscrowReassignmentError,
+  isReusableOperationsBookingEscrow,
+  isReassignablePendingOperationsTransaction,
   isReusableOperationsBookingTransaction,
   type OperationsBookingEscrowForLink,
   type OperationsBookingTransactionForLink,
@@ -14,6 +17,7 @@ const escrow: OperationsBookingEscrowForLink = {
   refundedAt: null,
   currency: 'INR',
   amountInPaise: 125000,
+  razorpayOrderId: 'order-1',
   razorpayPaymentId: 'pay_123',
   refundedAmountInPaise: 0,
   bookingOrderId: null,
@@ -69,8 +73,69 @@ test('rejects transactions belonging to a different customer, payment, amount, o
   }
 });
 
+test('allows only the pending task placeholder for this booking', () => {
+  assert.equal(
+    isReusableOperationsBookingTransaction({
+      ...reusableTransactionRequest,
+      transaction: {
+        ...transaction,
+        taskId: 'booknow-pending-booking-1',
+      },
+      allowedTaskIds: ['booknow-pending-booking-1'],
+    }),
+    true,
+  );
+  assert.equal(
+    isReusableOperationsBookingTransaction({
+      ...reusableTransactionRequest,
+      transaction: {
+        ...transaction,
+        taskId: 'booknow-pending-booking-2',
+      },
+      allowedTaskIds: ['booknow-pending-booking-1'],
+    }),
+    false,
+  );
+});
+
 test('allows a captured escrow already scoped to a task in this booking', () => {
   assert.equal(getOperationsBookingEscrowLinkError(request), null);
+});
+
+test('allows reusing a captured escrow only for the same payment and booking', () => {
+  assert.equal(
+    isReusableOperationsBookingEscrow({
+      ...request,
+      orderId: 'order-1',
+      paymentId: 'pay_123',
+    }),
+    true,
+  );
+  assert.equal(
+    isReusableOperationsBookingEscrow({
+      ...request,
+      orderId: 'order-other',
+      paymentId: 'pay_123',
+    }),
+    false,
+  );
+  assert.equal(
+    isReusableOperationsBookingEscrow({
+      ...request,
+      orderId: 'order-1',
+      paymentId: 'pay_other',
+    }),
+    false,
+  );
+  assert.equal(
+    isReusableOperationsBookingEscrow({
+      ...request,
+      escrow: { ...escrow, bookingOrderId: 'booking-other' },
+      orderId: 'order-1',
+      paymentId: 'pay_123',
+    }),
+    false,
+  );
 });
 
 test('rejects escrows that do not match customer, amount, or booking ownership', () => {
@@ -111,5 +176,88 @@ test('rejects refunded or task-bound escrows', () => {
       escrow: { ...escrow, taskId: 'task-from-another-booking' },
     }) || '',
     /another task/,
+  );
+});
+
+test('allows reassignment only for matching pending, unrefunded escrow ownership and amount', () => {
+  const pendingEscrow = {
+    ...escrow,
+    paymentStatus: 'pending',
+    status: 'pending',
+    bookingOrderId: 'old-booking',
+    taskId: 'booknow-pending-old-booking',
+  };
+  assert.equal(
+    getOperationsBookingPendingEscrowReassignmentError({
+      escrow: pendingEscrow,
+      posterUid: 'customer-1',
+      amountInPaise: 125000,
+    }),
+    null,
+  );
+  assert.match(
+    getOperationsBookingPendingEscrowReassignmentError({
+      escrow: { ...pendingEscrow, posterUid: 'customer-2' },
+      posterUid: 'customer-1',
+      amountInPaise: 125000,
+    }) || '',
+    /customer/,
+  );
+  assert.match(
+    getOperationsBookingPendingEscrowReassignmentError({
+      escrow: pendingEscrow,
+      posterUid: 'customer-1',
+      amountInPaise: 125001,
+    }) || '',
+    /amount/,
+  );
+  assert.match(
+    getOperationsBookingPendingEscrowReassignmentError({
+      escrow: { ...pendingEscrow, status: 'held', paymentStatus: 'captured' },
+      posterUid: 'customer-1',
+      amountInPaise: 125000,
+    }) || '',
+    /pending/,
+  );
+  assert.match(
+    getOperationsBookingPendingEscrowReassignmentError({
+      escrow: { ...pendingEscrow, refundedAmountInPaise: 1 },
+      posterUid: 'customer-1',
+      amountInPaise: 125000,
+    }) || '',
+    /Refunded/,
+  );
+});
+
+test('allows moving only a matching unprocessed transaction with the pending escrow', () => {
+  assert.equal(
+    isReassignablePendingOperationsTransaction({
+      transaction: { ...transaction, status: 'created' },
+      posterUid: 'customer-1',
+      amount: 1250,
+      orderId: 'order-1',
+      paymentId: 'pay_123',
+    }),
+    true,
+  );
+  assert.equal(
+    isReassignablePendingOperationsTransaction({
+      transaction: { ...transaction, status: 'captured' },
+      posterUid: 'customer-1',
+      amount: 1250,
+      orderId: 'order-1',
+      paymentId: 'pay_123',
+    }),
+    false,
+  );
+  assert.equal(
+    isReassignablePendingOperationsTransaction({
+      transaction: { ...transaction, userId: 'customer-2', status: 'created' },
+      posterUid: 'customer-1',
+      amount: 1250,
+      orderId: 'order-1',
+      paymentId: 'pay_123',
+    }),
+    false,
   );
 });

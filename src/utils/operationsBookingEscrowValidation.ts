@@ -5,6 +5,7 @@ export interface OperationsBookingEscrowForLink {
   refundedAt: Date | null;
   currency: string;
   amountInPaise: number;
+  razorpayOrderId: string;
   razorpayPaymentId: string | null;
   refundedAmountInPaise: number;
   bookingOrderId: string | null;
@@ -75,4 +76,69 @@ export function getOperationsBookingEscrowLinkError(params: {
     return 'Escrow is already linked to another task or booking';
   }
   return null;
+}
+
+export function isReusableOperationsBookingEscrow(params: {
+  escrow: OperationsBookingEscrowForLink;
+  posterUid: string;
+  amountInPaise: number;
+  bookingOrderId: string;
+  allowedTaskIds: string[];
+  orderId: string;
+  paymentId: string;
+}): boolean {
+  return (
+    params.escrow.razorpayOrderId === params.orderId &&
+    params.escrow.razorpayPaymentId === params.paymentId &&
+    getOperationsBookingEscrowLinkError(params) === null
+  );
+}
+
+export function getOperationsBookingPendingEscrowReassignmentError(params: {
+  escrow: OperationsBookingEscrowForLink;
+  posterUid: string;
+  amountInPaise: number;
+}): string | null {
+  const { escrow } = params;
+  if (escrow.posterUid !== params.posterUid) {
+    return 'Escrow customer does not match the booking customer';
+  }
+  if (escrow.status !== 'pending' || escrow.paymentStatus !== 'pending') {
+    return 'Only pending, uncaptured escrows can be reassigned';
+  }
+  if (
+    escrow.refundedAt ||
+    !Number.isFinite(escrow.refundedAmountInPaise) ||
+    escrow.refundedAmountInPaise > 0
+  ) {
+    return 'Refunded escrows cannot be reassigned';
+  }
+  if (escrow.currency.toUpperCase() !== 'INR') {
+    return 'Only INR escrows can be reassigned';
+  }
+  if (escrow.amountInPaise !== params.amountInPaise) {
+    return 'Escrow amount does not match the booking total';
+  }
+  if (!escrow.razorpayOrderId || !escrow.razorpayPaymentId) {
+    return 'Pending escrow must have a Razorpay order and payment ID';
+  }
+  return null;
+}
+
+export function isReassignablePendingOperationsTransaction(params: {
+  transaction: OperationsBookingTransactionForLink;
+  posterUid: string;
+  amount: number;
+  orderId: string;
+  paymentId: string;
+}): boolean {
+  const { transaction } = params;
+  return (
+    transaction.userId === params.posterUid &&
+    transaction.amount === params.amount &&
+    transaction.razorpayOrderId === params.orderId &&
+    (!transaction.razorpayPaymentId ||
+      transaction.razorpayPaymentId === params.paymentId) &&
+    ['created', 'authorized', 'pending'].includes(transaction.status)
+  );
 }

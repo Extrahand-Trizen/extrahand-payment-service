@@ -54,7 +54,12 @@ export function withPaymentDatabaseForExistingPayment(handler: RequestHandler): 
         taskId: req.params.taskId || body.taskId,
         bookingOrderId: req.params.bookingOrderId || body.bookingOrderId,
         razorpayOrderId: req.params.orderId || body.razorpayOrderId || body.orderId,
-        razorpayPaymentId: body.razorpayPaymentId || body.paymentId,
+        razorpayPaymentId:
+          body.razorpayPaymentId ||
+          body.paymentId ||
+          (String(req.params.escrowId || '').startsWith('pay_')
+            ? req.params.escrowId
+            : undefined),
         payoutId: req.params.payoutId || body.payoutId,
         refundId: req.params.refundId || body.refundId,
       };

@@ -9,8 +9,41 @@ import {
 } from '../services/bookNowGstService';
 import { asyncHandler } from '../middleware/errorHandler';
 import logger from '../config/logger';
+import {
+  getCancellationPolicy,
+  updateCancellationPolicy,
+} from '../services/cancellationPolicyConfig';
 
 export class FeeController {
+  static getCancellationPolicy = asyncHandler(async (_req: Request, res: Response) => {
+    try {
+      const cancellationPolicy = await getCancellationPolicy();
+      return res.status(200).json({ success: true, ...cancellationPolicy });
+    } catch (error) {
+      logger.error('Error getting cancellation policy:', error);
+      return res.status(500).json({
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to get cancellation policy',
+      });
+    }
+  });
+
+  static updateCancellationPolicy = asyncHandler(async (req: Request, res: Response) => {
+    try {
+      const cancellationPolicy = await updateCancellationPolicy(
+        req.body,
+        String(req.body?.updatedBy || req.header('X-User-Id') || 'operations'),
+      );
+      return res.status(200).json({ success: true, ...cancellationPolicy });
+    } catch (error) {
+      logger.warn('Invalid cancellation policy update:', error);
+      return res.status(400).json({
+        success: false,
+        error: error instanceof Error ? error.message : 'Invalid cancellation policy',
+      });
+    }
+  });
+
   /**
    * GET /api/v1/fees/structure
    * Get fee structure (percentages only) for frontend calculation

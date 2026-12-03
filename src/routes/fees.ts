@@ -1,5 +1,6 @@
 import express from 'express';
 import { FeeController } from '../controllers/FeeController';
+import { serviceAuthMiddleware } from '../middleware/serviceAuth';
 
 const router = express.Router();
 
@@ -9,6 +10,9 @@ const router = express.Router();
  * No authentication required - public endpoint (just percentages)
  */
 router.get('/structure', FeeController.getFeeStructure);
+
+router.get('/cancellation-policy', serviceAuthMiddleware, FeeController.getCancellationPolicy);
+router.put('/cancellation-policy', serviceAuthMiddleware, FeeController.updateCancellationPolicy);
 
 /**
  * GET /api/v1/fees/calculate?amount=:amount

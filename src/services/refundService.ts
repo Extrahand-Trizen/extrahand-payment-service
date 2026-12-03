@@ -1774,6 +1774,9 @@ export async function processBookNowLineItemRefund(params: {
       catalogId: resolvedCatalogId,
       tier: feeResult.tier,
       cancellationFee: feeResult.cancellationFee,
+      policyKey: feeResult.policyKey,
+      freeWindowHours: feeResult.freeWindowHours,
+      shortWindowHours: feeResult.shortWindowHours,
     });
     const resolvedLineTitle = taskTitle?.trim() || undefined;
     const lineDetail = {
@@ -1785,6 +1788,7 @@ export async function processBookNowLineItemRefund(params: {
       cancellationFeePercentage: feeResult.cancellationFeePercentage,
       cancellationPolicyLabel: cancellationPolicy.label,
       cancellationPolicyKey: cancellationPolicy.policyKey,
+      cancellationPolicyRevision: feeResult.policyRevision,
       cancelledAt: cancelledAt.toISOString(),
     };
 

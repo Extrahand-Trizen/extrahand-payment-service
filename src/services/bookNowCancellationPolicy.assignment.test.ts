@@ -5,6 +5,21 @@
 import assert from 'assert';
 import { Prisma } from '@prisma/client';
 
+let mockPolicy = {
+  revision: 1,
+  bookNow: {
+    freeWindowHours: 24,
+    shortWindowHours: 4,
+    feesByCategory: {
+      default: { within24Hours: 99, withinShortWindow: 199, partnerReached: 299 },
+      'full-house': { within24Hours: 99, withinShortWindow: 199, partnerReached: 299 },
+      'ac-services': { within24Hours: 99, withinShortWindow: 149, partnerReached: 249 },
+      'appliance-repair': { within24Hours: 49, withinShortWindow: 99, partnerReached: 149 },
+    },
+  },
+  hourly: { freeWindowMinutes: 120, lateCancellationFeeRupees: 49 },
+};
+
 // Mock fee structure dependency used by calculateBookNowCancellationFee for assigned path.
 jestMockFeeConfig();
 
@@ -24,6 +39,18 @@ function jestMockFeeConfig(): void {
           cancellationFees: {
             distribution: { toOtherParty: 1, toPlatform: 0 },
           },
+        }),
+      };
+    }
+    if (
+      request === './cancellationPolicyConfig' ||
+      request.endsWith('/cancellationPolicyConfig')
+    ) {
+      return {
+        getCancellationPolicy: async () => ({
+          policy: mockPolicy,
+          updatedAt: null,
+          updatedBy: null,
         }),
       };
     }
@@ -99,11 +126,68 @@ async function testAssignedPartnerReachedUnchanged(): Promise<void> {
   assert.strictEqual(Number(result.cancellationFee.toString()), 299);
 }
 
+async function testUsesPublishedFeeWindowsAndPolicyRevision(): Promise<void> {
+  mockPolicy = {
+    ...mockPolicy,
+    revision: 8,
+    bookNow: {
+      ...mockPolicy.bookNow,
+      freeWindowHours: 36,
+      shortWindowHours: 6,
+      feesByCategory: {
+        ...mockPolicy.bookNow.feesByCategory,
+        'ac-services': {
+          within24Hours: 125,
+          withinShortWindow: 175,
+          partnerReached: 225,
+        },
+      },
+    },
+  };
+  const result = await calculateBookNowCancellationFee({
+    catalogId: 'ac-services',
+    amount: 999,
+    taskStartDate: new Date('2026-08-10T12:00:00.000Z'),
+    cancelledAt: new Date('2026-08-09T12:00:00.000Z'), // exactly 24h before
+    partnerAssigned: true,
+  });
+  assert.strictEqual(result.tier, 'within_24h');
+  assert.strictEqual(Number(result.cancellationFee.toString()), 125);
+  assert.strictEqual(result.policyRevision, 8);
+}
+
+async function testUsesCategorySpecificFeeForNewCategory(): Promise<void> {
+  mockPolicy = {
+    ...mockPolicy,
+    bookNow: {
+      ...mockPolicy.bookNow,
+      feesByCategory: {
+        ...mockPolicy.bookNow.feesByCategory,
+        plumbing: {
+          within24Hours: 75,
+          withinShortWindow: 125,
+          partnerReached: 175,
+        },
+      },
+    },
+  };
+  const result = await calculateBookNowCancellationFee({
+    catalogId: 'plumbing',
+    amount: 999,
+    taskStartDate: new Date('2026-08-10T12:00:00.000Z'),
+    cancelledAt: new Date('2026-08-09T18:00:00.000Z'),
+    partnerAssigned: true,
+  });
+  assert.strictEqual(Number(result.cancellationFee.toString()), 75);
+}
+
 async function main(): Promise<void> {
   await testUnassignedFullRefundWithin24h();
   await testUnassignedFullRefundWithin4h();
   await testAssignedStillChargesWithin24h();
   await testAssignedPartnerReachedUnchanged();
+  await testUsesPublishedFeeWindowsAndPolicyRevision();
+  await testUsesCategorySpecificFeeForNewCategory();
   console.log('bookNowCancellationPolicy.assignment.test.ts: all tests passed');
 }
 

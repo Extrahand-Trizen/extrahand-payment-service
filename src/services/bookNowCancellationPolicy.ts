@@ -5,9 +5,11 @@
 
 import { Prisma } from '@prisma/client';
 import { getFeeStructure } from './feeConfigService';
+import {
+  getCancellationPolicy,
+  type CancellationPolicyConfiguration,
+} from './cancellationPolicyConfig';
 import type { CancellationFeeResult } from './feeCalculationService';
-
-export type BookNowPolicyGroup = 'home_cleaning' | 'ac_services' | 'appliance_repair';
 
 export type BookNowCancellationTier =
   | 'free'
@@ -23,51 +25,74 @@ const HOME_CLEANING_CATALOG_IDS = new Set([
   'mattress',
   'window-glass',
 ]);
+const AC_SERVICES_CATALOG_IDS = new Set([
+  'ac-services',
+  'ac-repair',
+  'ac-servicing',
+  'gas-refill',
+  'install',
+  'uninstall',
+]);
+const APPLIANCE_REPAIR_CATALOG_IDS = new Set([
+  'appliance-repair',
+  'washing-machine',
+  'refrigerator',
+  'water-purifier',
+  'geyser',
+]);
 
-const FLAT_FEES: Record<
-  BookNowPolicyGroup,
-  { within24h: number; within4h: number; partnerReached: number }
-> = {
-  home_cleaning: { within24h: 99, within4h: 199, partnerReached: 299 },
-  ac_services: { within24h: 99, within4h: 149, partnerReached: 249 },
-  appliance_repair: { within24h: 49, within4h: 99, partnerReached: 149 },
-};
+function normalizeBookNowCategoryKey(catalogId?: string | null): string {
+  return String(catalogId || '').trim().toLowerCase() || 'default';
+}
 
-export function resolveBookNowPolicyGroup(catalogId?: string | null): BookNowPolicyGroup {
-  const id = String(catalogId || '').trim().toLowerCase();
-  if (id === 'ac-services') return 'ac_services';
-  if (id === 'appliance-repair') return 'appliance_repair';
-  if (HOME_CLEANING_CATALOG_IDS.has(id)) return 'home_cleaning';
-  return 'home_cleaning';
+function feesForCategory(
+  catalogId: string,
+  policy: CancellationPolicyConfiguration['bookNow'],
+) {
+  if (policy.feesByCategory[catalogId]) return policy.feesByCategory[catalogId];
+  if (AC_SERVICES_CATALOG_IDS.has(catalogId) && policy.feesByCategory['ac-services']) {
+    return policy.feesByCategory['ac-services'];
+  }
+  if (
+    APPLIANCE_REPAIR_CATALOG_IDS.has(catalogId) &&
+    policy.feesByCategory['appliance-repair']
+  ) {
+    return policy.feesByCategory['appliance-repair'];
+  }
+  return policy.feesByCategory.default;
 }
 
 export function resolveBookNowCancellationTier(params: {
   taskStartDate: Date;
   cancelledAt: Date;
   partnerReachedLocation?: boolean;
+  policy?: CancellationPolicyConfiguration['bookNow'];
 }): BookNowCancellationTier {
   if (params.partnerReachedLocation) return 'partner_reached';
 
   const hoursUntilStart =
     (params.taskStartDate.getTime() - params.cancelledAt.getTime()) / (1000 * 60 * 60);
 
-  if (hoursUntilStart > 24) return 'free';
-  if (hoursUntilStart > 4) return 'within_24h';
+  const freeWindowHours = params.policy?.freeWindowHours ?? 24;
+  const shortWindowHours = params.policy?.shortWindowHours ?? 4;
+  if (hoursUntilStart > freeWindowHours) return 'free';
+  if (hoursUntilStart > shortWindowHours) return 'within_24h';
   return 'within_4h';
 }
 
 function flatFeeForTier(
-  group: BookNowPolicyGroup,
+  categoryKey: string,
   tier: BookNowCancellationTier,
+  policy: CancellationPolicyConfiguration['bookNow'],
 ): { feeRupees: number; policyKey: string } {
-  const fees = FLAT_FEES[group];
+  const fees = feesForCategory(categoryKey, policy);
   switch (tier) {
     case 'free':
       return { feeRupees: 0, policyKey: 'book_now_free' };
     case 'within_24h':
-      return { feeRupees: fees.within24h, policyKey: 'book_now_within_24h' };
+      return { feeRupees: fees.within24Hours, policyKey: 'book_now_within_24h' };
     case 'within_4h':
-      return { feeRupees: fees.within4h, policyKey: 'book_now_within_4h' };
+      return { feeRupees: fees.withinShortWindow, policyKey: 'book_now_within_4h' };
     case 'partner_reached':
       return { feeRupees: fees.partnerReached, policyKey: 'book_now_partner_reached' };
     default:
@@ -88,10 +113,19 @@ export async function calculateBookNowCancellationFee(params: {
    * When omitted, falls back to existing time-based tiers (legacy callers).
    */
   partnerAssigned?: boolean;
-}): Promise<CancellationFeeResult & { policyKey: string; tier: BookNowCancellationTier }> {
+}): Promise<
+  CancellationFeeResult & {
+    policyKey: string;
+    tier: BookNowCancellationTier;
+    policyRevision: number;
+    freeWindowHours: number;
+    shortWindowHours: number;
+  }
+> {
+  const policyRecord = await getCancellationPolicy();
   const feeStructure = await getFeeStructure();
   const originalAmount = new Prisma.Decimal(params.amount.toString());
-  const group = resolveBookNowPolicyGroup(params.catalogId);
+  const categoryKey = normalizeBookNowCategoryKey(params.catalogId);
 
   // No partner assigned → full refund of amount paid (incl. GST portion in amount); no time fees.
   if (params.partnerAssigned === false) {
@@ -104,6 +138,9 @@ export async function calculateBookNowCancellationFee(params: {
       toPlatform: zero,
       policyKey: 'book_now_no_partner_assigned',
       tier: 'free',
+      policyRevision: policyRecord.policy.revision,
+      freeWindowHours: policyRecord.policy.bookNow.freeWindowHours,
+      shortWindowHours: policyRecord.policy.bookNow.shortWindowHours,
       feeBreakdown: {
         originalAmount,
         cancellationFee: zero,
@@ -118,8 +155,13 @@ export async function calculateBookNowCancellationFee(params: {
     taskStartDate: params.taskStartDate,
     cancelledAt: params.cancelledAt,
     partnerReachedLocation: params.partnerReachedLocation,
+    policy: policyRecord.policy.bookNow,
   });
-  const { feeRupees, policyKey } = flatFeeForTier(group, tier);
+  const { feeRupees, policyKey } = flatFeeForTier(
+    categoryKey,
+    tier,
+    policyRecord.policy.bookNow,
+  );
 
   let cancellationFee = new Prisma.Decimal(feeRupees);
   if (cancellationFee.greaterThan(originalAmount)) {
@@ -150,6 +192,9 @@ export async function calculateBookNowCancellationFee(params: {
     toPlatform,
     policyKey,
     tier,
+    policyRevision: policyRecord.policy.revision,
+    freeWindowHours: policyRecord.policy.bookNow.freeWindowHours,
+    shortWindowHours: policyRecord.policy.bookNow.shortWindowHours,
     feeBreakdown: {
       originalAmount,
       cancellationFee,
@@ -164,24 +209,41 @@ export function describeBookNowCancellationPolicy(params: {
   catalogId?: string | null;
   tier: BookNowCancellationTier;
   cancellationFee: number | Prisma.Decimal;
+  policyKey?: string;
+  freeWindowHours?: number;
+  shortWindowHours?: number;
 }): { label: string; policyKey: string } {
-  const group = resolveBookNowPolicyGroup(params.catalogId);
+  const categoryKey = normalizeBookNowCategoryKey(params.catalogId);
   const fee = Math.round(parseFloat(String(params.cancellationFee)) || 0);
   const tier = params.tier;
 
+  if (params.policyKey === 'book_now_no_partner_assigned') {
+    return {
+      label: 'Free cancellation — no partner assigned',
+      policyKey: 'book_now_no_partner_assigned',
+    };
+  }
   if (tier === 'free' || fee <= 0) {
     return {
-      label: 'Free cancellation — more than 24 hours before service',
+      label: `Free cancellation — more than ${params.freeWindowHours ?? 24} hours before service`,
       policyKey: 'book_now_free',
     };
   }
 
   const groupLabel =
-    group === 'ac_services'
-      ? 'AC Services'
-      : group === 'appliance_repair'
-        ? 'Appliance Repair'
-        : 'Home Cleaning';
+    categoryKey === 'default'
+      ? 'Book Now'
+      : AC_SERVICES_CATALOG_IDS.has(categoryKey)
+        ? 'AC Services'
+        : APPLIANCE_REPAIR_CATALOG_IDS.has(categoryKey)
+          ? 'Appliance Repair'
+          : HOME_CLEANING_CATALOG_IDS.has(categoryKey)
+            ? 'Home Cleaning'
+            : categoryKey
+                .split(/[-_ ]+/)
+                .filter(Boolean)
+                .map((part) => part[0].toUpperCase() + part.slice(1))
+                .join(' ') || 'Book Now';
 
   if (tier === 'partner_reached') {
     return {
@@ -191,12 +253,12 @@ export function describeBookNowCancellationPolicy(params: {
   }
   if (tier === 'within_4h') {
     return {
-      label: `₹${fee} cancellation fee (${groupLabel}) — within 4 hours of service`,
+      label: `₹${fee} cancellation fee (${groupLabel}) — within ${params.shortWindowHours ?? 4} hours of service`,
       policyKey: 'book_now_within_4h',
     };
   }
   return {
-    label: `₹${fee} cancellation fee (${groupLabel}) — within 24 hours of service`,
+    label: `₹${fee} cancellation fee (${groupLabel}) — between ${params.shortWindowHours ?? 4} and ${params.freeWindowHours ?? 24} hours of service`,
     policyKey: 'book_now_within_24h',
   };
 }

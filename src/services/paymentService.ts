@@ -14,6 +14,7 @@ import logger from '../config/logger';
 import { getCurrentPaymentEnvironment, prisma } from '../config/prisma';
 import { isPostgresConnected } from '../config/database';
 import { buildRazorpayOrderNotes } from '../utils/paymentSanitizer';
+import { getPaymentErrorMessage } from '../utils/paymentError';
 import {
   isReviewBypassPhone,
   isReviewBypassUid,
@@ -226,7 +227,10 @@ const createOrderWithoutIdempotency = async (
     };
   } catch (error: any) {
     logger.error('Error creating order:', error);
-    return { success: false, error: error.message };
+    return {
+      success: false,
+      error: getPaymentErrorMessage(error, 'Failed to create Razorpay order'),
+    };
   }
 };
 
@@ -437,7 +441,7 @@ async function createOrderWithIdempotency(
     });
     return { success: true, order };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = getPaymentErrorMessage(error, 'Failed to create Razorpay order');
     const retryDelay = Math.min(5_000 * 2 ** Math.max(0, (latest?.attemptCount ?? 1) - 1), 300_000);
     await prisma.jobQueue.update({
       where: { jobId },

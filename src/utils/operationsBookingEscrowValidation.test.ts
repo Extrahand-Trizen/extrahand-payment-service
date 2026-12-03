@@ -54,6 +54,14 @@ const reusableTransactionRequest: Parameters<
 
 test('allows reusing a captured transaction only when it matches this booking payment', () => {
   assert.equal(isReusableOperationsBookingTransaction(reusableTransactionRequest), true);
+  assert.equal(
+    isReusableOperationsBookingTransaction({
+      ...reusableTransactionRequest,
+      transaction: { ...transaction, amount: 1500 },
+      amount: undefined,
+    }),
+    true,
+  );
 });
 
 test('rejects transactions belonging to a different customer, payment, amount, or task', () => {
@@ -130,6 +138,16 @@ test('allows reusing a captured escrow only for the same payment and booking', (
   assert.equal(
     isReusableOperationsBookingEscrow({
       ...request,
+      escrow: { ...escrow, amountInPaise: 150000 },
+      amountInPaise: undefined,
+      orderId: 'order-1',
+      paymentId: 'pay_123',
+    }),
+    true,
+  );
+  assert.equal(
+    isReusableOperationsBookingEscrow({
+      ...request,
       escrow: { ...escrow, bookingOrderId: 'booking-other' },
       orderId: 'order-1',
       paymentId: 'pay_123',
@@ -179,19 +197,21 @@ test('rejects refunded or task-bound escrows', () => {
   );
 });
 
-test('allows reassignment only for matching pending, unrefunded escrow ownership and amount', () => {
+test('allows reassignment for matching pending, unrefunded escrow ownership without amount matching', () => {
   const pendingEscrow = {
     ...escrow,
+    amountInPaise: 150000,
     paymentStatus: 'pending',
     status: 'pending',
     bookingOrderId: 'old-booking',
-    taskId: 'booknow-pending-old-booking',
+    taskId: 'task-1',
   };
   assert.equal(
     getOperationsBookingPendingEscrowReassignmentError({
       escrow: pendingEscrow,
       posterUid: 'customer-1',
-      amountInPaise: 125000,
+      bookingOrderId: 'new-booking',
+      allowedTaskIds: ['task-1'],
     }),
     null,
   );
@@ -199,23 +219,17 @@ test('allows reassignment only for matching pending, unrefunded escrow ownership
     getOperationsBookingPendingEscrowReassignmentError({
       escrow: { ...pendingEscrow, posterUid: 'customer-2' },
       posterUid: 'customer-1',
-      amountInPaise: 125000,
+      bookingOrderId: 'new-booking',
+      allowedTaskIds: ['task-1'],
     }) || '',
     /customer/,
   );
   assert.match(
     getOperationsBookingPendingEscrowReassignmentError({
-      escrow: pendingEscrow,
-      posterUid: 'customer-1',
-      amountInPaise: 125001,
-    }) || '',
-    /amount/,
-  );
-  assert.match(
-    getOperationsBookingPendingEscrowReassignmentError({
       escrow: { ...pendingEscrow, status: 'held', paymentStatus: 'captured' },
       posterUid: 'customer-1',
-      amountInPaise: 125000,
+      bookingOrderId: 'new-booking',
+      allowedTaskIds: ['task-1'],
     }) || '',
     /pending/,
   );
@@ -223,9 +237,46 @@ test('allows reassignment only for matching pending, unrefunded escrow ownership
     getOperationsBookingPendingEscrowReassignmentError({
       escrow: { ...pendingEscrow, refundedAmountInPaise: 1 },
       posterUid: 'customer-1',
-      amountInPaise: 125000,
+      bookingOrderId: 'new-booking',
+      allowedTaskIds: ['task-1'],
     }) || '',
     /Refunded/,
+  );
+  assert.match(
+    getOperationsBookingPendingEscrowReassignmentError({
+      escrow: { ...pendingEscrow, taskId: 'task-other' },
+      posterUid: 'customer-1',
+      bookingOrderId: 'new-booking',
+      allowedTaskIds: ['task-1'],
+    }) || '',
+    /different task/,
+  );
+  assert.equal(
+    getOperationsBookingPendingEscrowReassignmentError({
+      escrow: {
+        ...pendingEscrow,
+        bookingOrderId: 'new-booking',
+        taskId: 'booknow-pending-new-booking',
+      },
+      posterUid: 'customer-1',
+      bookingOrderId: 'new-booking',
+      allowedTaskIds: ['task-1'],
+    }),
+    null,
+  );
+  assert.equal(
+    getOperationsBookingPendingEscrowReassignmentError({
+      escrow: {
+        ...pendingEscrow,
+        taskId: 'booknow-pending-old-booking',
+        razorpayPaymentId: null,
+        associatedTaskIds: ['task-1'],
+      },
+      posterUid: 'customer-1',
+      bookingOrderId: 'new-booking',
+      allowedTaskIds: ['task-1'],
+    }),
+    null,
   );
 });
 

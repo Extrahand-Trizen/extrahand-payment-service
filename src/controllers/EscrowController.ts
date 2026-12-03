@@ -348,6 +348,7 @@ export class EscrowController {
       bookingOrderId,
       posterUid,
       amount,
+      verifyAmount,
       razorpayPaymentId,
       allowedTaskIds,
       expectedCustomerEmail,
@@ -357,6 +358,7 @@ export class EscrowController {
       bookingOrderId: String(bookingOrderId || ''),
       posterUid: String(posterUid || ''),
       amount: Number(amount),
+      verifyAmount: verifyAmount === false ? false : undefined,
       razorpayPaymentId: String(razorpayPaymentId || ''),
       allowedTaskIds: Array.isArray(allowedTaskIds)
         ? allowedTaskIds.map((id: unknown) => String(id))
@@ -475,9 +477,10 @@ export class EscrowController {
     const {
       bookingOrderId,
       posterUid,
-      amount,
       taskId,
       linkedByAdminId,
+      replaceDestinationEscrowId,
+      destinationTaskIds,
       expectedCurrentBookingOrderId,
       expectedCurrentTaskId,
       lineItemTaskIds,
@@ -486,10 +489,14 @@ export class EscrowController {
     if (
       typeof bookingOrderId !== 'string' ||
       typeof posterUid !== 'string' ||
-      typeof amount !== 'number' ||
       typeof taskId !== 'string' ||
       typeof linkedByAdminId !== 'string' ||
       !linkedByAdminId.trim() ||
+      (replaceDestinationEscrowId !== undefined &&
+        typeof replaceDestinationEscrowId !== 'string') ||
+      (destinationTaskIds !== undefined &&
+        (!Array.isArray(destinationTaskIds) ||
+          destinationTaskIds.some((id: unknown) => typeof id !== 'string'))) ||
       (expectedCurrentBookingOrderId !== undefined &&
         expectedCurrentBookingOrderId !== null &&
         typeof expectedCurrentBookingOrderId !== 'string') ||
@@ -497,7 +504,7 @@ export class EscrowController {
         typeof expectedCurrentTaskId !== 'string')
     ) {
       throw new BadRequestError(
-        'bookingOrderId, posterUid, amount, taskId, and linkedByAdminId are required',
+        'bookingOrderId, posterUid, taskId, and linkedByAdminId are required',
       );
     }
 
@@ -505,9 +512,10 @@ export class EscrowController {
       escrowId,
       bookingOrderId,
       posterUid,
-      amount,
       taskId,
       linkedByAdminId,
+      replaceDestinationEscrowId,
+      destinationTaskIds,
       expectedCurrentBookingOrderId,
       expectedCurrentTaskId,
       lineItemTaskIds,
@@ -530,8 +538,9 @@ export class EscrowController {
    */
   static async getEscrowStatus(req: Request, res: Response): Promise<void> {
     const { escrowId } = req.params;
+    const userId = String(req.headers['x-user-id'] || '').trim() || undefined;
 
-    const result = await getEscrowStatus(escrowId);
+    const result = await getEscrowStatus(escrowId, userId);
 
     if (!result.success) {
       throw new NotFoundError(result.error || 'Escrow not found');

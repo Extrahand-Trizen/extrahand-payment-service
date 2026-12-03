@@ -1008,7 +1008,7 @@ export async function createBookingEscrow(params: {
 
 async function validateExistingOperationsBookingPayment(params: {
   posterUid: string;
-  amount: number;
+  amount?: number;
   bookingOrderId: string;
   orderId: string;
   paymentId: string;
@@ -1089,7 +1089,8 @@ async function validateExistingOperationsBookingPayment(params: {
         taskId: existingPaymentEscrow.taskId,
       },
       posterUid: params.posterUid,
-      amountInPaise: Math.round(params.amount * 100),
+      amountInPaise:
+        params.amount === undefined ? undefined : Math.round(params.amount * 100),
       bookingOrderId: params.bookingOrderId,
       allowedTaskIds,
       orderId: params.orderId,
@@ -1129,6 +1130,7 @@ export async function verifyCapturedBookingPayment(params: {
   bookingOrderId: string;
   posterUid: string;
   amount: number;
+  verifyAmount?: boolean;
   razorpayPaymentId: string;
   allowedTaskIds?: string[];
   expectedCustomerEmail?: string;
@@ -1167,7 +1169,10 @@ export async function verifyCapturedBookingPayment(params: {
       error: 'Payment must be captured in full and paid in INR',
     };
   }
-  if (Number(payment.amount) !== Math.round(params.amount * 100)) {
+  if (
+    params.verifyAmount !== false &&
+    Number(payment.amount) !== Math.round(params.amount * 100)
+  ) {
     return {
       success: false,
       error: `Captured payment ₹${(Number(payment.amount) / 100).toFixed(2)} does not match booking total ₹${params.amount.toFixed(2)}`,
@@ -1220,7 +1225,7 @@ export async function verifyCapturedBookingPayment(params: {
 
   const existingLinkCheck = await validateExistingOperationsBookingPayment({
     posterUid,
-    amount: params.amount,
+    amount: params.verifyAmount === false ? undefined : params.amount,
     bookingOrderId,
     orderId,
     paymentId,
@@ -1246,6 +1251,7 @@ export async function createBookingEscrowFromCapturedPayment(params: {
   bookingOrderId: string;
   posterUid: string;
   amount: number;
+  verifyAmount?: boolean;
   allowedTaskIds?: string[];
   taskAmount?: number;
   taskCategory?: string;
@@ -1272,7 +1278,10 @@ export async function createBookingEscrowFromCapturedPayment(params: {
 
   const payment = paymentResult.payment as Record<string, any>;
   const orderId = String(payment.order_id || '').trim();
-  const expectedAmountPaise = Math.round(params.amount * 100);
+  const expectedAmountPaise =
+    params.verifyAmount === false
+      ? Number(payment.amount)
+      : Math.round(params.amount * 100);
   if (
     String(payment.status || '').toLowerCase() !== 'captured' ||
     payment.captured !== true ||
@@ -1285,7 +1294,10 @@ export async function createBookingEscrowFromCapturedPayment(params: {
       error: 'Payment must be captured in full and paid in INR',
     };
   }
-  if (Number(payment.amount) !== expectedAmountPaise) {
+  if (
+    params.verifyAmount !== false &&
+    Number(payment.amount) !== expectedAmountPaise
+  ) {
     return {
       success: false,
       error: `Captured payment ₹${(Number(payment.amount) / 100).toFixed(2)} does not match booking total ₹${params.amount.toFixed(2)}`,
@@ -1355,7 +1367,7 @@ export async function createBookingEscrowFromCapturedPayment(params: {
 
   const existingLinkCheck = await validateExistingOperationsBookingPayment({
     posterUid,
-    amount: params.amount,
+    amount: params.verifyAmount === false ? undefined : params.amount,
     bookingOrderId,
     orderId,
     paymentId,
@@ -1384,7 +1396,10 @@ export async function createBookingEscrowFromCapturedPayment(params: {
     taskId: params.taskId,
     posterUid,
     performerUid: 'pending_assignment',
-    amount: params.amount,
+    amount:
+      params.verifyAmount === false
+        ? expectedAmountPaise / 100
+        : params.amount,
     taskAmount: params.taskAmount,
     currency: 'INR',
     taskCategory: params.taskCategory,
@@ -2403,7 +2418,10 @@ export async function updateEscrowOnPaymentCapture(
  * Get escrow by ID
  * Now uses Postgres only
  */
-export async function getEscrowById(escrowId: string): Promise<any | null> {
+export async function getEscrowById(
+  escrowId: string,
+  userId?: string,
+): Promise<any | null> {
   try {
     if (!isPostgresConnected()) {
       return null;
@@ -2416,6 +2434,39 @@ export async function getEscrowById(escrowId: string): Promise<any | null> {
     
     if (!postgresEscrow && prismaDev) {
       postgresEscrow = await prismaDev.escrow.findFirst({ where: lookup });
+    }
+
+    if (!postgresEscrow && escrowId.startsWith('pay_')) {
+      const paymentEnvironment = userId
+        ? await resolvePaymentEnvironment(userId)
+        : 'live';
+      const paymentResult = await getPaymentDetails(escrowId, paymentEnvironment);
+      if (!paymentResult.success) {
+        logger.warn('Could not resolve pending escrow by Razorpay payment ID', {
+          paymentId: escrowId,
+          error: paymentResult.error,
+        });
+        return null;
+      }
+
+      const razorpayOrderId = String(paymentResult.payment.order_id || '').trim();
+      if (!razorpayOrderId) return null;
+
+      postgresEscrow = await prisma.escrow.findFirst({
+        where: { razorpayOrderId },
+      });
+      if (!postgresEscrow && !userId && prismaDev) {
+        postgresEscrow = await prismaDev.escrow.findFirst({
+          where: { razorpayOrderId },
+        });
+      }
+      if (
+        !postgresEscrow ||
+        postgresEscrow.status !== 'pending' ||
+        postgresEscrow.paymentStatus !== 'pending'
+      ) {
+        return null;
+      }
     }
 
     return postgresEscrow ? await convertPostgresEscrowToFrontendFormat(postgresEscrow) : null;
@@ -2651,13 +2702,16 @@ export async function getEscrowByTaskIdAndVisitId(
  * Get escrow status
  * Now uses Postgres only
  */
-export async function getEscrowStatus(escrowId: string): Promise<{
+export async function getEscrowStatus(
+  escrowId: string,
+  userId?: string,
+): Promise<{
   success: boolean;
   escrow?: any;
   error?: string;
 }> {
   try {
-    const escrow = await getEscrowById(escrowId);
+    const escrow = await getEscrowById(escrowId, userId);
 
     if (!escrow) {
       return { success: false, error: 'Escrow not found' };
@@ -3031,9 +3085,10 @@ export async function linkExistingOperationsBookingEscrow(params: {
   escrowId: string;
   bookingOrderId: string;
   posterUid: string;
-  amount: number;
   taskId: string;
   linkedByAdminId: string;
+  replaceDestinationEscrowId?: string;
+  destinationTaskIds?: string[];
   expectedCurrentBookingOrderId?: string | null;
   expectedCurrentTaskId?: string;
   lineItemTaskIds?: Array<{ packageSlug?: string; taskId: string }>;
@@ -3048,28 +3103,50 @@ export async function linkExistingOperationsBookingEscrow(params: {
   const posterUid = String(params.posterUid || '').trim();
   const taskId = String(params.taskId || '').trim();
   const linkedByAdminId = String(params.linkedByAdminId || '').trim();
-  const amountInPaise = Math.round(Number(params.amount) * 100);
 
   if (
     !paymentReference ||
     !bookingOrderId ||
     !posterUid ||
     !taskId ||
-    !linkedByAdminId ||
-    !Number.isFinite(amountInPaise) ||
-    amountInPaise <= 0
+    !linkedByAdminId
   ) {
     return {
       success: false,
-      error: 'Valid payment reference, booking, customer, amount, task, and admin details are required',
+      error: 'Valid payment reference, booking, customer, task, and admin details are required',
     };
   }
 
-  const existing = await prisma.escrow.findFirst({
+  const paymentEnvironment = await resolvePaymentEnvironment(posterUid);
+  let paymentResult:
+    | Awaited<ReturnType<typeof getPaymentDetails>>
+    | undefined;
+  let existing = await prisma.escrow.findFirst({
     where: paymentReference.startsWith('pay_')
       ? { razorpayPaymentId: paymentReference }
       : { escrowId: paymentReference },
   });
+  if (!existing && paymentReference.startsWith('pay_')) {
+    paymentResult = await getPaymentDetails(paymentReference, paymentEnvironment);
+    if (!paymentResult.success) {
+      return {
+        success: false,
+        error: paymentResult.error || 'Could not verify the Razorpay payment',
+      };
+    }
+    const razorpayOrderId = String(paymentResult.payment.order_id || '').trim();
+    if (!razorpayOrderId) {
+      return { success: false, error: 'Razorpay payment has no associated order' };
+    }
+    const matchingEscrows = await prisma.escrow.findMany({
+      where: { razorpayOrderId },
+      take: 2,
+    });
+    if (matchingEscrows.length > 1) {
+      return { success: false, error: 'Razorpay order is linked to multiple escrows' };
+    }
+    existing = matchingEscrows[0] || null;
+  }
   if (!existing) {
     return { success: false, error: 'Escrow for this payment was not found' };
   }
@@ -3098,6 +3175,21 @@ export async function linkExistingOperationsBookingEscrow(params: {
   const refundedAmountInPaise = Number.isFinite(refundedAmount)
     ? refundedAmount
     : Number.POSITIVE_INFINITY;
+  const oldMetadata =
+    existing.metadata &&
+    typeof existing.metadata === 'object' &&
+    !Array.isArray(existing.metadata)
+      ? (existing.metadata as Record<string, unknown>)
+      : {};
+  const associatedTaskIds = Array.isArray(oldMetadata.bookNowLineItems)
+    ? oldMetadata.bookNowLineItems
+        .map((item) =>
+          item && typeof item === 'object'
+            ? String((item as Record<string, unknown>).taskId || '').trim()
+            : '',
+        )
+        .filter(Boolean)
+    : [];
   const pendingReassignmentError = getOperationsBookingPendingEscrowReassignmentError({
     escrow: {
       posterUid: existing.posterUid,
@@ -3111,26 +3203,32 @@ export async function linkExistingOperationsBookingEscrow(params: {
       refundedAmountInPaise,
       bookingOrderId: existing.bookingOrderId,
       taskId: existing.taskId,
+      associatedTaskIds,
     },
     posterUid,
-    amountInPaise,
+    bookingOrderId,
+    allowedTaskIds: [
+      taskId,
+      ...(params.lineItemTaskIds || []).map((item) => String(item.taskId || '').trim()),
+    ],
   });
 
   if (!pendingReassignmentError) {
+    const paymentId = paymentReference.startsWith('pay_')
+      ? paymentReference
+      : existing.razorpayPaymentId || '';
     if (
       paymentReference.startsWith('pay_') &&
+      existing.razorpayPaymentId &&
       existing.razorpayPaymentId !== paymentReference
     ) {
       return { success: false, error: 'Payment ID does not match the escrow' };
     }
-    if (!existing.razorpayPaymentId) {
-      return { success: false, error: 'Pending escrow has no Razorpay payment ID' };
+    if (!paymentId) {
+      return { success: false, error: 'A Razorpay payment ID is required for reassignment' };
     }
-    const paymentEnvironment = await resolvePaymentEnvironment(posterUid);
-    const paymentResult = await getPaymentDetails(
-      existing.razorpayPaymentId,
-      paymentEnvironment,
-    );
+    paymentResult =
+      paymentResult || (await getPaymentDetails(paymentId, paymentEnvironment));
     if (!paymentResult.success) {
       return {
         success: false,
@@ -3149,7 +3247,6 @@ export async function linkExistingOperationsBookingEscrow(params: {
     ).trim();
     if (
       String(razorpayPayment.order_id || '') !== existing.razorpayOrderId ||
-      Number(razorpayPayment.amount) !== amountInPaise ||
       String(razorpayPayment.currency || '').toUpperCase() !== 'INR' ||
       Number(razorpayPayment.amount_refunded || 0) > 0 ||
       razorpayPayment.captured === true ||
@@ -3160,24 +3257,180 @@ export async function linkExistingOperationsBookingEscrow(params: {
     ) {
       return {
         success: false,
-        error: 'Razorpay payment is not pending for this customer, order, and amount',
+        error: 'Razorpay payment is not pending for this customer and order',
       };
     }
 
-    const competingTargetEscrow = await prisma.escrow.findFirst({
+    const competingTargetEscrows = await prisma.escrow.findMany({
       where: { bookingOrderId, NOT: { id: existing.id } },
-      select: { id: true },
+      take: 2,
     });
+    if (competingTargetEscrows.length > 1) {
+      return {
+        success: false,
+        error: 'Destination booking has multiple payment escrows and needs reconciliation',
+      };
+    }
+    let competingTargetEscrow:
+      | (typeof competingTargetEscrows)[number]
+      | undefined = competingTargetEscrows[0];
+    let competingTargetMetadata: Prisma.InputJsonValue | undefined;
+    let competingTargetTransactionIds: string[] = [];
     if (competingTargetEscrow) {
-      return { success: false, error: 'The destination booking already has another escrow' };
+      if (
+        !params.replaceDestinationEscrowId ||
+        competingTargetEscrow.escrowId !== params.replaceDestinationEscrowId
+      ) {
+        return { success: false, error: 'The destination booking already has another escrow' };
+      }
+
+      const competingMetadata =
+        competingTargetEscrow.metadata &&
+        typeof competingTargetEscrow.metadata === 'object' &&
+        !Array.isArray(competingTargetEscrow.metadata)
+          ? (competingTargetEscrow.metadata as Record<string, unknown>)
+          : {};
+      const competingPaymentData =
+        competingTargetEscrow.razorpayPaymentData &&
+        typeof competingTargetEscrow.razorpayPaymentData === 'object' &&
+        !Array.isArray(competingTargetEscrow.razorpayPaymentData)
+          ? (competingTargetEscrow.razorpayPaymentData as Record<string, unknown>)
+          : {};
+      const competingTaskIds = Array.isArray(competingMetadata.bookNowLineItems)
+        ? competingMetadata.bookNowLineItems
+            .map((item) =>
+              item && typeof item === 'object'
+                ? String((item as Record<string, unknown>).taskId || '').trim()
+                : '',
+            )
+            .filter(Boolean)
+        : [];
+      const destinationTaskIds = (params.destinationTaskIds || [])
+        .map((id) => String(id || '').trim())
+        .filter(Boolean);
+      const competingPendingError = getOperationsBookingPendingEscrowReassignmentError({
+        escrow: {
+          posterUid: competingTargetEscrow.posterUid,
+          paymentStatus: competingTargetEscrow.paymentStatus,
+          status: competingTargetEscrow.status,
+          refundedAt: competingTargetEscrow.refundedAt,
+          currency: competingTargetEscrow.currency,
+          amountInPaise: competingTargetEscrow.amount.toNumber(),
+          razorpayOrderId: competingTargetEscrow.razorpayOrderId,
+          razorpayPaymentId: competingTargetEscrow.razorpayPaymentId,
+          refundedAmountInPaise: Number(competingPaymentData.amount_refunded || 0),
+          bookingOrderId: competingTargetEscrow.bookingOrderId,
+          taskId: competingTargetEscrow.taskId,
+          associatedTaskIds: competingTaskIds,
+        },
+        posterUid,
+        bookingOrderId,
+        allowedTaskIds: destinationTaskIds,
+      });
+      if (
+        competingPendingError ||
+        !destinationTaskIds.length ||
+        !competingTargetEscrow.razorpayPaymentId
+      ) {
+        return {
+          success: false,
+          error:
+            competingPendingError ||
+            'Destination escrow cannot be verified as pending for the same task',
+        };
+      }
+      const competingPaymentResult = await getPaymentDetails(
+        competingTargetEscrow.razorpayPaymentId,
+        paymentEnvironment,
+      );
+      if (!competingPaymentResult.success) {
+        return {
+          success: false,
+          error:
+            competingPaymentResult.error ||
+            'Could not verify the destination payment status',
+        };
+      }
+      const competingPayment =
+        competingPaymentResult.payment as Record<string, unknown>;
+      const competingNotes =
+        competingPayment.notes &&
+        typeof competingPayment.notes === 'object' &&
+        !Array.isArray(competingPayment.notes)
+          ? (competingPayment.notes as Record<string, unknown>)
+          : {};
+      const competingCustomerUid = String(
+        competingNotes.posterUid ||
+          competingNotes.customerUid ||
+          competingNotes.userId ||
+          '',
+      ).trim();
+      if (
+        String(competingPayment.order_id || '') !==
+          competingTargetEscrow.razorpayOrderId ||
+        String(competingPayment.currency || '').toUpperCase() !== 'INR' ||
+        Number(competingPayment.amount_refunded || 0) > 0 ||
+        competingPayment.captured === true ||
+        !['created', 'authorized'].includes(
+          String(competingPayment.status || '').toLowerCase(),
+        ) ||
+        (competingCustomerUid && competingCustomerUid !== posterUid)
+      ) {
+        return {
+          success: false,
+          error: 'Destination escrow is not a pending payment for this customer',
+        };
+      }
+      const competingTransactions = await prisma.transaction.findMany({
+        where: { razorpayOrderId: competingTargetEscrow.razorpayOrderId },
+        select: {
+          id: true,
+          userId: true,
+          taskId: true,
+          razorpayOrderId: true,
+          razorpayPaymentId: true,
+          status: true,
+        },
+      });
+      if (
+        competingTransactions.length > 1 ||
+        (competingTransactions.length === 1 &&
+          (competingTransactions[0].userId !== posterUid ||
+            competingTransactions[0].razorpayPaymentId !==
+              competingTargetEscrow.razorpayPaymentId ||
+            !['created', 'authorized', 'pending'].includes(
+              competingTransactions[0].status,
+            ) ||
+            (competingTransactions[0].taskId &&
+              !destinationTaskIds.includes(competingTransactions[0].taskId))))
+      ) {
+        return {
+          success: false,
+          error: 'Destination transaction is not eligible to be unlinked',
+        };
+      }
+      competingTargetMetadata = {
+        ...competingMetadata,
+        lastOperationsPaymentUnlink: {
+          linkedByAdminId,
+          bookingOrderId,
+          taskIds: destinationTaskIds,
+          unlinkedAt: new Date().toISOString(),
+          reason: 'replaced-by-pending-operations-payment',
+        },
+      } as Prisma.InputJsonValue;
+      competingTargetTransactionIds = competingTransactions.map(
+        (transaction) => transaction.id,
+      );
     }
 
+    const transactionFilters: Record<string, unknown>[] = [
+      { razorpayOrderId: existing.razorpayOrderId },
+    ];
+    if (paymentId) transactionFilters.push({ razorpayPaymentId: paymentId });
     const transactions = await prisma.transaction.findMany({
       where: {
-        OR: [
-          { razorpayPaymentId: existing.razorpayPaymentId },
-          { razorpayOrderId: existing.razorpayOrderId },
-        ],
+        OR: transactionFilters,
       },
       select: {
         id: true,
@@ -3199,9 +3452,8 @@ export async function linkExistingOperationsBookingEscrow(params: {
             amount: Number(transactions[0].amount),
           },
           posterUid,
-          amount: Number(params.amount),
           orderId: existing.razorpayOrderId,
-          paymentId: existing.razorpayPaymentId || '',
+          paymentId,
         }))
     ) {
       return {
@@ -3212,12 +3464,6 @@ export async function linkExistingOperationsBookingEscrow(params: {
 
     const oldBookingOrderId = existing.bookingOrderId;
     const oldTaskId = existing.taskId;
-    const oldMetadata =
-      existing.metadata &&
-      typeof existing.metadata === 'object' &&
-      !Array.isArray(existing.metadata)
-        ? (existing.metadata as Record<string, unknown>)
-        : {};
     const oldLineItems = Array.isArray(oldMetadata.bookNowLineItems)
       ? oldMetadata.bookNowLineItems
       : [];
@@ -3244,6 +3490,61 @@ export async function linkExistingOperationsBookingEscrow(params: {
     let updatedEscrow: Awaited<ReturnType<typeof prisma.escrow.findUnique>>;
     try {
       updatedEscrow = await prisma.$transaction(async (tx) => {
+        if (competingTargetEscrow) {
+          const unlinkResult = await tx.escrow.updateMany({
+            where: {
+              id: competingTargetEscrow.id,
+              bookingOrderId,
+              posterUid,
+              status: 'pending',
+              paymentStatus: 'pending',
+              refundedAt: null,
+              razorpayPaymentId: competingTargetEscrow.razorpayPaymentId,
+            },
+            data: {
+              bookingOrderId: null,
+              metadata: competingTargetMetadata,
+            },
+          });
+          if (unlinkResult.count !== 1) {
+            throw new Error('Destination pending escrow changed before it could be unlinked');
+          }
+          for (const transactionId of competingTargetTransactionIds) {
+            await tx.transaction.updateMany({
+              where: {
+                id: transactionId,
+                status: { in: ['created', 'authorized', 'pending'] },
+              },
+              data: { taskId: null },
+            });
+          }
+          await tx.ledger.updateMany({
+            where: { escrowId: competingTargetEscrow.id },
+            data: { taskId: null },
+          });
+          await tx.auditLog.create({
+            data: {
+              entityType: 'escrow',
+              entityId: competingTargetEscrow.escrowId,
+              action: 'updated',
+              actorId: linkedByAdminId,
+              actorType: 'admin',
+              source: 'operations-booking-pending-payment-replacement',
+              oldValue: {
+                bookingOrderId,
+                taskId: competingTargetEscrow.taskId,
+                status: competingTargetEscrow.status,
+                paymentStatus: competingTargetEscrow.paymentStatus,
+              },
+              newValue: {
+                bookingOrderId: null,
+                taskId: competingTargetEscrow.taskId,
+                status: competingTargetEscrow.status,
+                paymentStatus: competingTargetEscrow.paymentStatus,
+              },
+            },
+          });
+        }
         const updateResult = await tx.escrow.updateMany({
           where: {
             id: existing.id,
@@ -3259,6 +3560,7 @@ export async function linkExistingOperationsBookingEscrow(params: {
           data: {
             taskId,
             bookingOrderId,
+            razorpayPaymentId: paymentId,
             metadata: {
               ...oldMetadata,
               lastOperationsPaymentReassignment: {
@@ -3280,7 +3582,7 @@ export async function linkExistingOperationsBookingEscrow(params: {
         if (transactions.length === 1) {
           await tx.transaction.update({
             where: { id: transactions[0].id },
-            data: { taskId },
+            data: { taskId, razorpayPaymentId: paymentId },
           });
         }
         await tx.ledger.updateMany({
@@ -3298,12 +3600,14 @@ export async function linkExistingOperationsBookingEscrow(params: {
             oldValue: {
               bookingOrderId: oldBookingOrderId,
               taskId: oldTaskId,
+              razorpayPaymentId: existing.razorpayPaymentId,
               status: existing.status,
               paymentStatus: existing.paymentStatus,
             },
             newValue: {
               bookingOrderId,
               taskId,
+              razorpayPaymentId: paymentId,
               status: existing.status,
               paymentStatus: existing.paymentStatus,
             },
@@ -3353,7 +3657,6 @@ export async function linkExistingOperationsBookingEscrow(params: {
       taskId: existing.taskId,
     },
     posterUid,
-    amountInPaise,
     bookingOrderId,
     allowedTaskIds: [...allowedTaskIds],
   });

@@ -10,6 +10,7 @@ export interface OperationsBookingEscrowForLink {
   refundedAmountInPaise: number;
   bookingOrderId: string | null;
   taskId: string;
+  associatedTaskIds?: string[];
 }
 
 export interface OperationsBookingTransactionForLink {
@@ -24,7 +25,7 @@ export interface OperationsBookingTransactionForLink {
 export function isReusableOperationsBookingTransaction(params: {
   transaction: OperationsBookingTransactionForLink;
   posterUid: string;
-  amount: number;
+  amount?: number;
   orderId: string;
   paymentId: string;
   allowedTaskIds: string[];
@@ -32,7 +33,7 @@ export function isReusableOperationsBookingTransaction(params: {
   const { transaction } = params;
   return (
     transaction.userId === params.posterUid &&
-    transaction.amount === params.amount &&
+    (params.amount === undefined || transaction.amount === params.amount) &&
     transaction.razorpayOrderId === params.orderId &&
     transaction.razorpayPaymentId === params.paymentId &&
     transaction.status === 'captured' &&
@@ -43,7 +44,7 @@ export function isReusableOperationsBookingTransaction(params: {
 export function getOperationsBookingEscrowLinkError(params: {
   escrow: OperationsBookingEscrowForLink;
   posterUid: string;
-  amountInPaise: number;
+  amountInPaise?: number;
   bookingOrderId: string;
   allowedTaskIds: string[];
 }): string | null {
@@ -62,7 +63,10 @@ export function getOperationsBookingEscrowLinkError(params: {
   if (escrow.currency.toUpperCase() !== 'INR') {
     return 'Only INR escrows can be linked to this booking';
   }
-  if (escrow.amountInPaise !== params.amountInPaise) {
+  if (
+    params.amountInPaise !== undefined &&
+    escrow.amountInPaise !== params.amountInPaise
+  ) {
     return 'Escrow amount does not match the booking total';
   }
   if (escrow.refundedAmountInPaise > 0) {
@@ -81,7 +85,7 @@ export function getOperationsBookingEscrowLinkError(params: {
 export function isReusableOperationsBookingEscrow(params: {
   escrow: OperationsBookingEscrowForLink;
   posterUid: string;
-  amountInPaise: number;
+  amountInPaise?: number;
   bookingOrderId: string;
   allowedTaskIds: string[];
   orderId: string;
@@ -97,7 +101,8 @@ export function isReusableOperationsBookingEscrow(params: {
 export function getOperationsBookingPendingEscrowReassignmentError(params: {
   escrow: OperationsBookingEscrowForLink;
   posterUid: string;
-  amountInPaise: number;
+  bookingOrderId: string;
+  allowedTaskIds: string[];
 }): string | null {
   const { escrow } = params;
   if (escrow.posterUid !== params.posterUid) {
@@ -116,11 +121,16 @@ export function getOperationsBookingPendingEscrowReassignmentError(params: {
   if (escrow.currency.toUpperCase() !== 'INR') {
     return 'Only INR escrows can be reassigned';
   }
-  if (escrow.amountInPaise !== params.amountInPaise) {
-    return 'Escrow amount does not match the booking total';
+  const pendingTaskId = `booknow-pending-${params.bookingOrderId}`;
+  const escrowTaskIds = [escrow.taskId, ...(escrow.associatedTaskIds || [])];
+  if (
+    !escrowTaskIds.some((id) => params.allowedTaskIds.includes(id)) &&
+    !(escrow.bookingOrderId === params.bookingOrderId && escrow.taskId === pendingTaskId)
+  ) {
+    return 'Pending escrow is linked to a different task';
   }
-  if (!escrow.razorpayOrderId || !escrow.razorpayPaymentId) {
-    return 'Pending escrow must have a Razorpay order and payment ID';
+  if (!escrow.razorpayOrderId) {
+    return 'Pending escrow must have a Razorpay order ID';
   }
   return null;
 }
@@ -128,14 +138,14 @@ export function getOperationsBookingPendingEscrowReassignmentError(params: {
 export function isReassignablePendingOperationsTransaction(params: {
   transaction: OperationsBookingTransactionForLink;
   posterUid: string;
-  amount: number;
+  amount?: number;
   orderId: string;
   paymentId: string;
 }): boolean {
   const { transaction } = params;
   return (
     transaction.userId === params.posterUid &&
-    transaction.amount === params.amount &&
+    (params.amount === undefined || transaction.amount === params.amount) &&
     transaction.razorpayOrderId === params.orderId &&
     (!transaction.razorpayPaymentId ||
       transaction.razorpayPaymentId === params.paymentId) &&

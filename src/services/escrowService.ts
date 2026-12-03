@@ -3,7 +3,10 @@ import logger from '../config/logger';
 import { resolveEscrowTaskAmountForPayout } from '../utils/escrowFinanceUtils';
 import { ensurePostgresReady, isPostgresConnected } from '../config/database';
 import { REVIEW_ORDER_ID_PREFIX } from '../utils/reviewBypass';
-import { getOperationsBookingEscrowLinkError } from '../utils/operationsBookingEscrowValidation';
+import {
+  getOperationsBookingEscrowLinkError,
+  isReusableOperationsBookingTransaction,
+} from '../utils/operationsBookingEscrowValidation';
 // PaymentTransaction model removed - using Postgres Ledger instead
 import { createOrder, getOrderDetails, getPaymentDetails } from './paymentService';
 import { resolvePaymentEnvironment } from '../config/paymentEnvironment';
@@ -1005,6 +1008,7 @@ export async function verifyCapturedBookingPayment(params: {
   posterUid: string;
   amount: number;
   razorpayPaymentId: string;
+  allowedTaskIds?: string[];
   expectedCustomerEmail?: string;
   expectedCustomerPhone?: string;
 }): Promise<{
@@ -1092,15 +1096,40 @@ export async function verifyCapturedBookingPayment(params: {
     };
   }
 
-  const [existingPaymentEscrow, existingTransaction, existingOrderEscrow] = await Promise.all([
+  const [existingPaymentEscrow, existingTransactions, existingOrderEscrow] = await Promise.all([
     prisma.escrow.findFirst({ where: { razorpayPaymentId: paymentId }, select: { id: true } }),
-    prisma.transaction.findFirst({
+    prisma.transaction.findMany({
       where: { OR: [{ razorpayPaymentId: paymentId }, { razorpayOrderId: orderId }] },
-      select: { id: true },
+      select: {
+        userId: true,
+        taskId: true,
+        razorpayOrderId: true,
+        razorpayPaymentId: true,
+        amount: true,
+        status: true,
+      },
     }),
     prisma.escrow.findFirst({ where: { razorpayOrderId: orderId }, select: { id: true } }),
   ]);
-  if (existingPaymentEscrow || existingTransaction || existingOrderEscrow) {
+  const reusableTransaction =
+    existingTransactions.length === 1 &&
+    isReusableOperationsBookingTransaction({
+      transaction: {
+        ...existingTransactions[0],
+        taskId: existingTransactions[0].taskId || null,
+        amount: Number(existingTransactions[0].amount),
+      },
+      posterUid,
+      amount: params.amount,
+      orderId,
+      paymentId,
+      allowedTaskIds: params.allowedTaskIds || [],
+    });
+  if (
+    existingPaymentEscrow ||
+    (existingTransactions.length > 0 && !reusableTransaction) ||
+    existingOrderEscrow
+  ) {
     return { success: false, error: 'This payment is already linked to another transaction or booking' };
   }
 
@@ -1120,6 +1149,7 @@ export async function createBookingEscrowFromCapturedPayment(params: {
   bookingOrderId: string;
   posterUid: string;
   amount: number;
+  allowedTaskIds?: string[];
   taskAmount?: number;
   taskCategory?: string;
   metadata?: Record<string, any>;
@@ -1226,15 +1256,40 @@ export async function createBookingEscrowFromCapturedPayment(params: {
     };
   }
 
-  const [existingPaymentEscrow, existingTransaction, existingOrderEscrow] = await Promise.all([
+  const [existingPaymentEscrow, existingTransactions, existingOrderEscrow] = await Promise.all([
     prisma.escrow.findFirst({ where: { razorpayPaymentId: paymentId }, select: { id: true } }),
-    prisma.transaction.findFirst({
+    prisma.transaction.findMany({
       where: { OR: [{ razorpayPaymentId: paymentId }, { razorpayOrderId: orderId }] },
-      select: { id: true },
+      select: {
+        userId: true,
+        taskId: true,
+        razorpayOrderId: true,
+        razorpayPaymentId: true,
+        amount: true,
+        status: true,
+      },
     }),
     prisma.escrow.findFirst({ where: { razorpayOrderId: orderId }, select: { id: true } }),
   ]);
-  if (existingPaymentEscrow || existingTransaction || existingOrderEscrow) {
+  const reusableTransaction =
+    existingTransactions.length === 1 &&
+    isReusableOperationsBookingTransaction({
+      transaction: {
+        ...existingTransactions[0],
+        taskId: existingTransactions[0].taskId || null,
+        amount: Number(existingTransactions[0].amount),
+      },
+      posterUid,
+      amount: params.amount,
+      orderId,
+      paymentId,
+      allowedTaskIds: params.allowedTaskIds || [],
+    });
+  if (
+    existingPaymentEscrow ||
+    (existingTransactions.length > 0 && !reusableTransaction) ||
+    existingOrderEscrow
+  ) {
     return { success: false, error: 'This payment is already linked to another transaction or booking' };
   }
 
@@ -1278,6 +1333,16 @@ export async function createBookingEscrowFromCapturedPayment(params: {
       success: false,
       error: captured.error || 'Payment was verified but could not be linked to the booking',
     };
+  }
+  if (reusableTransaction) {
+    await prisma.transaction.updateMany({
+      where: {
+        razorpayPaymentId: paymentId,
+        razorpayOrderId: orderId,
+        userId: posterUid,
+      },
+      data: { taskId: params.taskId },
+    });
   }
 
   return {

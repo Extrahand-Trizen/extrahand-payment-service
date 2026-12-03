@@ -11,6 +11,34 @@ export interface OperationsBookingEscrowForLink {
   taskId: string;
 }
 
+export interface OperationsBookingTransactionForLink {
+  userId: string;
+  taskId: string | null;
+  razorpayOrderId: string;
+  razorpayPaymentId: string | null;
+  amount: number;
+  status: string;
+}
+
+export function isReusableOperationsBookingTransaction(params: {
+  transaction: OperationsBookingTransactionForLink;
+  posterUid: string;
+  amount: number;
+  orderId: string;
+  paymentId: string;
+  allowedTaskIds: string[];
+}): boolean {
+  const { transaction } = params;
+  return (
+    transaction.userId === params.posterUid &&
+    transaction.amount === params.amount &&
+    transaction.razorpayOrderId === params.orderId &&
+    transaction.razorpayPaymentId === params.paymentId &&
+    transaction.status === 'captured' &&
+    (!transaction.taskId || params.allowedTaskIds.includes(transaction.taskId))
+  );
+}
+
 export function getOperationsBookingEscrowLinkError(params: {
   escrow: OperationsBookingEscrowForLink;
   posterUid: string;

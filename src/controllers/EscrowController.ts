@@ -291,6 +291,7 @@ export class EscrowController {
       amount,
       taskAmount,
       taskCategory,
+      allowedTaskIds,
       metadata,
       razorpayPaymentId,
       expectedCustomerEmail,
@@ -307,6 +308,9 @@ export class EscrowController {
       bookingOrderId: String(bookingOrderId),
       posterUid: String(posterUid),
       amount: Number(amount),
+      allowedTaskIds: Array.isArray(allowedTaskIds)
+        ? allowedTaskIds.map((id: unknown) => String(id))
+        : [],
       taskAmount: Number.isFinite(Number(taskAmount)) ? Number(taskAmount) : undefined,
       taskCategory: taskCategory ? String(taskCategory) : undefined,
       metadata:
@@ -345,6 +349,7 @@ export class EscrowController {
       posterUid,
       amount,
       razorpayPaymentId,
+      allowedTaskIds,
       expectedCustomerEmail,
       expectedCustomerPhone,
     } = req.body || {};
@@ -353,6 +358,9 @@ export class EscrowController {
       posterUid: String(posterUid || ''),
       amount: Number(amount),
       razorpayPaymentId: String(razorpayPaymentId || ''),
+      allowedTaskIds: Array.isArray(allowedTaskIds)
+        ? allowedTaskIds.map((id: unknown) => String(id))
+        : [],
       expectedCustomerEmail: expectedCustomerEmail ? String(expectedCustomerEmail) : undefined,
       expectedCustomerPhone: expectedCustomerPhone ? String(expectedCustomerPhone) : undefined,
     });

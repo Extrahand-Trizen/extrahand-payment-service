@@ -2,7 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   getOperationsBookingEscrowLinkError,
+  isReusableOperationsBookingTransaction,
   type OperationsBookingEscrowForLink,
+  type OperationsBookingTransactionForLink,
 } from './operationsBookingEscrowValidation';
 
 const escrow: OperationsBookingEscrowForLink = {
@@ -25,6 +27,47 @@ const request = {
   bookingOrderId: 'booking-1',
   allowedTaskIds: ['task-1'],
 };
+
+const transaction: OperationsBookingTransactionForLink = {
+  userId: 'customer-1',
+  taskId: 'task-1',
+  razorpayOrderId: 'order-1',
+  razorpayPaymentId: 'pay_123',
+  amount: 1250,
+  status: 'captured',
+};
+
+const reusableTransactionRequest: Parameters<
+  typeof isReusableOperationsBookingTransaction
+>[0] = {
+  transaction,
+  posterUid: 'customer-1',
+  amount: 1250,
+  orderId: 'order-1',
+  paymentId: 'pay_123',
+  allowedTaskIds: ['task-1'],
+};
+
+test('allows reusing a captured transaction only when it matches this booking payment', () => {
+  assert.equal(isReusableOperationsBookingTransaction(reusableTransactionRequest), true);
+});
+
+test('rejects transactions belonging to a different customer, payment, amount, or task', () => {
+  const invalidRequests: Parameters<typeof isReusableOperationsBookingTransaction>[0][] = [
+    { ...reusableTransactionRequest, posterUid: 'customer-2' },
+    { ...reusableTransactionRequest, amount: 1251 },
+    { ...reusableTransactionRequest, orderId: 'order-2' },
+    { ...reusableTransactionRequest, paymentId: 'pay_other' },
+    { ...reusableTransactionRequest, allowedTaskIds: ['task-other'] },
+    {
+      ...reusableTransactionRequest,
+      transaction: { ...transaction, status: 'failed' },
+    },
+  ];
+  for (const invalidRequest of invalidRequests) {
+    assert.equal(isReusableOperationsBookingTransaction(invalidRequest), false);
+  }
+});
 
 test('allows a captured escrow already scoped to a task in this booking', () => {
   assert.equal(getOperationsBookingEscrowLinkError(request), null);

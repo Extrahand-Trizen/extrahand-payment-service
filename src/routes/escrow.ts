@@ -79,6 +79,14 @@ router.get(
   withPaymentDatabaseForExistingPayment(asyncHandler(EscrowController.getEscrowStatus)),
 );
 
+router.get(
+  '/payment/:paymentId',
+  withPaymentDatabaseForUser(
+    asyncHandler(EscrowController.getEscrowByRazorpayPaymentId),
+    requestUserId,
+  ),
+);
+
 /**
  * GET /api/v1/escrow/booking-order/:bookingOrderId
  * Get escrow by Book Now booking order id

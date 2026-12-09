@@ -27,6 +27,7 @@ import {
   resolvePaymentCaller,
 } from '../utils/paymentCaller';
 import logger from '../config/logger';
+import { validateCapturedRazorpayPayment } from '../utils/capturedPaymentValidation';
 import { prisma } from '../config/prisma';
 import { isReviewBypassOrderId } from '../utils/reviewBypass';
 import { processBookNowLineItemRefund } from '../services/refundService';
@@ -178,12 +179,40 @@ export class PaymentController {
       throw new BadRequestError(result.message || result.error || 'Payment verification failed');
     }
 
+    const authoritativePayment = await getPaymentDetails(
+      razorpay_payment_id,
+      paymentEnvironment,
+    );
+    if (!authoritativePayment.success) {
+      throw new BadRequestError(
+        authoritativePayment.error || 'Could not verify the Razorpay payment',
+      );
+    }
+    const authoritativeOrder = await getOrderDetails(
+      razorpay_order_id,
+      paymentEnvironment,
+    );
+    if (!authoritativeOrder.success || !authoritativeOrder.order) {
+      throw new BadRequestError(
+        authoritativeOrder.error || 'Could not verify the Razorpay order',
+      );
+    }
+    const captureValidation = validateCapturedRazorpayPayment({
+      payment: authoritativePayment.payment,
+      order: authoritativeOrder.order,
+      expectedPaymentId: razorpay_payment_id,
+      expectedOrderId: razorpay_order_id,
+    });
+    if (!captureValidation.success) {
+      throw new BadRequestError(captureValidation.error);
+    }
+
     const captureResult = await updateEscrowOnPaymentCapture(
       razorpay_order_id,
       razorpay_payment_id,
       'captured',
-      undefined,
-      { fastVerification: true },
+      captureValidation.payment,
+      { fastVerification: true, captureAuthoritativelyVerified: true },
     );
 
     if (!captureResult.success) {

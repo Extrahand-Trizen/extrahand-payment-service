@@ -48,6 +48,21 @@ export type CouponReserveResult = {
   error?: string;
 };
 
+export type CouponRedemptionLookupResult = {
+  success: boolean;
+  redemption?: {
+    id: string;
+    couponId: string;
+    couponCode: string;
+    userId: string;
+    flowType: string;
+    discountAmount: number;
+    status: string;
+    expiresAt?: string | null;
+  };
+  error?: string;
+};
+
 export class CouponClient {
   private static baseURL(): string {
     const env = validateEnv() as ReturnType<typeof validateEnv> & {
@@ -252,6 +267,36 @@ export class CouponClient {
         status: ax.response?.status,
         message: ax.message,
       });
+    }
+  }
+
+  static async getRedemption(
+    redemptionId: string,
+    userId: string,
+  ): Promise<CouponRedemptionLookupResult> {
+    const id = String(redemptionId || '').trim();
+    const normalizedUserId = String(userId || '').trim();
+    if (!id || !normalizedUserId) {
+      return { success: false, error: 'Coupon redemption and customer are required' };
+    }
+    try {
+      const response = await axios.get(
+        `${this.baseURL()}/api/v1/coupons/redemptions/${encodeURIComponent(id)}`,
+        { headers: this.headers(normalizedUserId), timeout: 10000 },
+      );
+      return response.data;
+    } catch (err) {
+      const ax = err as AxiosError<any>;
+      const data = ax.response?.data;
+      logger.warn('[CouponClient] redemption lookup failed', {
+        redemptionId: id,
+        status: ax.response?.status,
+        message: ax.message,
+      });
+      return {
+        success: false,
+        error: data?.message || data?.error || ax.message,
+      };
     }
   }
 

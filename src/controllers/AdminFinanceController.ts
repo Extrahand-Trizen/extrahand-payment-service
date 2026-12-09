@@ -6,7 +6,15 @@ import { applyPayoutStatusToProfile } from '../services/userPaymentProfileServic
 import { notifyPayoutCompleted } from '../services/paymentNotificationService';
 import { Prisma } from '@prisma/client';
 import { BadRequestError, ConflictError, NotFoundError } from '../errors/AppError';
-import { createRefundAmountPaise } from '../services/paymentService';
+import {
+  createRefundAmountPaise,
+  resolvePaymentEnvironmentForPayment,
+} from '../services/paymentService';
+import {
+  getPaymentClient,
+  normalizePaymentEnvironment,
+  type PaymentEnvironment,
+} from '../config/paymentEnvironment';
 import {
   markEscrowRefunded,
   syncRecurringVisitRefundSafely,
@@ -17,6 +25,7 @@ import { toAdminBankAccount } from '../services/bankAccountSecrets';
 import { calculateFees } from '../services/feeCalculationService';
 import logger from '../config/logger';
 import { usesCurrentPlatformCommissionPolicy } from '../utils/platformCommissionPolicy';
+import { selectRazorpayPaymentIdFromOrderPayments } from '../utils/razorpayOrderPaymentResolution';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
@@ -31,6 +40,71 @@ function parseOffset(value: unknown): number {
   const parsed = Number(value ?? 0);
   if (!Number.isFinite(parsed)) return 0;
   return Math.max(Math.floor(parsed), 0);
+}
+
+async function backfillRazorpayPaymentIds(
+  rows: any[],
+  targetPrisma: Awaited<ReturnType<typeof getPrismaClientForEnvironment>>,
+): Promise<void> {
+  const missingIds = rows.filter(
+    (row) => !row.razorpayPaymentId && typeof row.razorpayOrderId === 'string' && row.razorpayOrderId,
+  );
+
+  for (let index = 0; index < missingIds.length; index += 5) {
+    await Promise.all(
+      missingIds.slice(index, index + 5).map(async (row) => {
+        const orderId = row.razorpayOrderId as string;
+        const expectedAmountInPaise = Math.round(Number(row.amountInRupees) * 100);
+        if (!Number.isSafeInteger(expectedAmountInPaise) || expectedAmountInPaise <= 0) return;
+        const metadata =
+          row.metadata && typeof row.metadata === 'object'
+            ? (row.metadata as Record<string, unknown>)
+            : {};
+
+        try {
+          const paymentEnvironment: PaymentEnvironment =
+            typeof metadata.paymentEnvironment === 'string'
+              ? normalizePaymentEnvironment(metadata.paymentEnvironment)
+              : await resolvePaymentEnvironmentForPayment(undefined, orderId);
+          const client = getPaymentClient(paymentEnvironment);
+          const response = await client.orders.fetchPayments(orderId);
+          const payments = (response as { items?: unknown[] }).items ?? [];
+          const paymentId = selectRazorpayPaymentIdFromOrderPayments(
+            payments,
+            orderId,
+            expectedAmountInPaise,
+          );
+          if (!paymentId) return;
+
+          row.razorpayPaymentId = paymentId;
+          try {
+            const rowId = String(row.id);
+            await Promise.all([
+              targetPrisma.escrow.updateMany({
+                where: { id: rowId, razorpayPaymentId: null },
+                data: { razorpayPaymentId: paymentId },
+              }),
+              targetPrisma.transaction.updateMany({
+                where: { id: rowId, razorpayPaymentId: null },
+                data: { razorpayPaymentId: paymentId },
+              }),
+            ]);
+          } catch (error: any) {
+            logger.warn('Could not persist Razorpay payment ID from dashboard lookup', {
+              orderId,
+              error: error.message,
+            });
+          }
+        } catch (error: any) {
+          row.razorpayPaymentIdLookupFailed = true;
+          logger.warn('Could not retrieve Razorpay payment ID for dashboard transaction', {
+            orderId,
+            error: error.message,
+          });
+        }
+      }),
+    );
+  }
 }
 
 /**
@@ -431,6 +505,8 @@ export class AdminFinanceController {
       allRows = allRows.slice(offset, offset + limit);
     }
 
+    await backfillRazorpayPaymentIds(allRows, targetPrisma);
+
     // Batch fetch payouts for these escrows (instead of per-row include subquery)
     let payoutByEscrowId = new Map<string, any>();
     if (allRows.length > 0) {
@@ -495,6 +571,7 @@ export class AdminFinanceController {
         escrowId: escrow.escrowId,
         razorpayOrderId: escrow.razorpayOrderId,
         razorpayPaymentId: escrow.razorpayPaymentId,
+        razorpayPaymentIdLookupFailed: escrow.razorpayPaymentIdLookupFailed === true,
         taskId: escrow.taskId,
         applicationId: escrow.applicationId,
         CustomerUid: escrow.posterUid,

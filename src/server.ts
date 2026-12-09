@@ -18,6 +18,10 @@ import {
   startBookNowPaymentCallbackWorker,
   stopBookNowPaymentCallbackWorker,
 } from './services/bookNowPaymentCallbackQueue';
+import {
+  startBookNowPaymentReconciliationScheduler,
+  stopBookNowPaymentReconciliationScheduler,
+} from './services/bookNowPaymentReconciliationScheduler';
 
 const env = validateEnv();
 
@@ -62,6 +66,7 @@ async function startServer() {
 
     startRefundReconciliationScheduler();
     startBookNowPaymentCallbackWorker();
+    startBookNowPaymentReconciliationScheduler();
 
     // Graceful shutdown — only when CapRover/Docker actually stops the container
     let shuttingDown = false;
@@ -73,6 +78,7 @@ async function startServer() {
       });
       try {
         stopRefundReconciliationScheduler();
+        stopBookNowPaymentReconciliationScheduler();
         stopBookNowPaymentCallbackWorker();
         await disconnectDatabase();
       } catch (err) {

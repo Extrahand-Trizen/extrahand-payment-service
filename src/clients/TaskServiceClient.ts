@@ -21,6 +21,7 @@ export class TaskServiceClient {
     escrowId: string;
     razorpayOrderId: string;
     taskId: string;
+    razorpayPaymentId?: string;
   }): Promise<{ success: boolean; tasks?: any[]; order?: any; error?: string }> {
     try {
       const response = await axios.post(
@@ -29,10 +30,17 @@ export class TaskServiceClient {
         { headers: this.headers(), timeout: 15000 }
       );
 
-      if (response.data?.success) {
+      const materializedTasks = response.data?.data?.tasks;
+      if (
+        response.status >= 200 &&
+        response.status < 300 &&
+        response.data?.success === true &&
+        Array.isArray(materializedTasks) &&
+        materializedTasks.length > 0
+      ) {
         return {
           success: true,
-          tasks: response.data?.data?.tasks,
+          tasks: materializedTasks,
           order: response.data?.data?.order,
         };
       }

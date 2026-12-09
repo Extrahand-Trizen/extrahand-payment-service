@@ -22,6 +22,37 @@ export interface OperationsBookingTransactionForLink {
   status: string;
 }
 
+export function isEligibleOperationsBookingCouponRedemption(params: {
+  status: string;
+  paymentStatus: string | null;
+  expiresAt?: string | null;
+}): boolean {
+  if (params.status === 'REDEEMED') {
+    return params.paymentStatus === 'captured';
+  }
+  if (params.status !== 'PENDING') {
+    return false;
+  }
+  if (!params.expiresAt) {
+    return true;
+  }
+  const expiresAt = new Date(params.expiresAt).getTime();
+  return Number.isFinite(expiresAt) && expiresAt > Date.now();
+}
+
+export function getOperationsBookingCouponFlagError(params: {
+  couponApplied?: boolean;
+  hasCouponMetadata: boolean;
+}): string | null {
+  if (params.couponApplied === true && !params.hasCouponMetadata) {
+    return 'Coupon was marked as applied, but the source payment has no coupon redemption';
+  }
+  if (params.couponApplied === false && params.hasCouponMetadata) {
+    return 'Source payment has coupon details; confirm coupon applied before linking';
+  }
+  return null;
+}
+
 export function isReusableOperationsBookingTransaction(params: {
   transaction: OperationsBookingTransactionForLink;
   posterUid: string;
@@ -98,18 +129,23 @@ export function isReusableOperationsBookingEscrow(params: {
   );
 }
 
-export function getOperationsBookingPendingEscrowReassignmentError(params: {
+export function getOperationsBookingEscrowReassignmentError(params: {
   escrow: OperationsBookingEscrowForLink;
   posterUid: string;
   bookingOrderId: string;
   allowedTaskIds: string[];
+  amountInPaise?: number;
+  allowVerifiedSourceAssociation?: boolean;
+  allowOrphanedCapturedPayment?: boolean;
 }): string | null {
   const { escrow } = params;
   if (escrow.posterUid !== params.posterUid) {
     return 'Escrow customer does not match the booking customer';
   }
-  if (escrow.status !== 'pending' || escrow.paymentStatus !== 'pending') {
-    return 'Only pending, uncaptured escrows can be reassigned';
+  const isPending = escrow.status === 'pending' && escrow.paymentStatus === 'pending';
+  const isCaptured = escrow.status === 'held' && escrow.paymentStatus === 'captured';
+  if (!isPending && !(isCaptured && params.allowOrphanedCapturedPayment)) {
+    return 'Only pending escrows or captured escrows with an orphaned association can be reassigned';
   }
   if (
     escrow.refundedAt ||
@@ -121,11 +157,36 @@ export function getOperationsBookingPendingEscrowReassignmentError(params: {
   if (escrow.currency.toUpperCase() !== 'INR') {
     return 'Only INR escrows can be reassigned';
   }
+  if (
+    params.amountInPaise !== undefined &&
+    escrow.amountInPaise !== params.amountInPaise
+  ) {
+    return 'Escrow amount does not match the booking payment';
+  }
+  if (isCaptured && !escrow.razorpayPaymentId) {
+    return 'Captured escrow is missing its Razorpay payment ID';
+  }
   const pendingTaskId = `booknow-pending-${params.bookingOrderId}`;
   const escrowTaskIds = [escrow.taskId, ...(escrow.associatedTaskIds || [])];
+  const associationMatchesDestination =
+    escrowTaskIds.some((id) => params.allowedTaskIds.includes(id)) ||
+    (escrow.bookingOrderId === params.bookingOrderId && escrow.taskId === pendingTaskId);
+  const hasStaleAssociation =
+    (Boolean(escrow.bookingOrderId) && escrow.bookingOrderId !== params.bookingOrderId) ||
+    escrowTaskIds.some(
+      (id) =>
+        Boolean(id) &&
+        id !== pendingTaskId &&
+        !params.allowedTaskIds.includes(id),
+    );
   if (
-    !escrowTaskIds.some((id) => params.allowedTaskIds.includes(id)) &&
-    !(escrow.bookingOrderId === params.bookingOrderId && escrow.taskId === pendingTaskId)
+    !associationMatchesDestination &&
+    !(
+      (isPending && params.allowVerifiedSourceAssociation) ||
+      (isCaptured &&
+        params.allowOrphanedCapturedPayment &&
+        hasStaleAssociation)
+    )
   ) {
     return 'Pending escrow is linked to a different task';
   }
@@ -141,6 +202,10 @@ export function isReassignablePendingOperationsTransaction(params: {
   amount?: number;
   orderId: string;
   paymentId: string;
+  allowedTaskIds?: string[];
+  allowVerifiedSourceAssociation?: boolean;
+  allowOrphanedCapturedPayment?: boolean;
+  allowCapturedForTargetAssociation?: boolean;
 }): boolean {
   const { transaction } = params;
   return (
@@ -149,6 +214,13 @@ export function isReassignablePendingOperationsTransaction(params: {
     transaction.razorpayOrderId === params.orderId &&
     (!transaction.razorpayPaymentId ||
       transaction.razorpayPaymentId === params.paymentId) &&
-    ['created', 'authorized', 'pending'].includes(transaction.status)
+    (['created', 'authorized', 'pending'].includes(transaction.status) ||
+        ((params.allowOrphanedCapturedPayment === true ||
+          params.allowCapturedForTargetAssociation === true) &&
+        transaction.status === 'captured')) &&
+    (!transaction.taskId ||
+      (params.allowedTaskIds || []).includes(transaction.taskId) ||
+      params.allowVerifiedSourceAssociation === true ||
+      params.allowOrphanedCapturedPayment === true)
   );
 }

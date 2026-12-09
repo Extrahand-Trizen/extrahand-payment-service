@@ -18,6 +18,10 @@ import {
 import { getWebhookSecret, type PaymentEnvironment } from '../config/paymentEnvironment';
 import { runWithPaymentEnvironment } from '../config/prisma';
 import { syncRefundSettlementsForDate } from '../services/refundSettlementService';
+import { getPaymentDetails, getOrderDetails } from '../services/paymentService';
+import { validateCapturedRazorpayPayment } from '../utils/capturedPaymentValidation';
+import { getPaymentClient } from '../config/paymentEnvironment';
+import { selectRazorpayPaymentIdFromOrderPayments } from '../utils/razorpayOrderPaymentResolution';
 
 const router = express.Router();
 
@@ -158,7 +162,7 @@ router.post(
         break;
 
       case 'payment.captured':
-        await handlePaymentCaptured(event.payload);
+        await handlePaymentCaptured(event.payload, webhookEnvironment);
         break;
 
       case 'payment.failed':
@@ -167,7 +171,7 @@ router.post(
 
       case 'order.paid':
         // Order is fully paid (all payments captured)
-        await handleOrderPaid(event.payload);
+        await handleOrderPaid(event.payload, webhookEnvironment);
         break;
 
       case 'payment.refunded':
@@ -240,28 +244,57 @@ async function handlePaymentAuthorized(payload: any): Promise<void> {
 /**
  * Handle payment.captured event
  */
-async function handlePaymentCaptured(payload: any): Promise<void> {
+async function handlePaymentCaptured(
+  payload: any,
+  paymentEnvironment: PaymentEnvironment,
+): Promise<void> {
   try {
-    const payment = payload.payment?.entity;
-    const order = payload.order?.entity;
+    const webhookPayment = payload.payment?.entity;
+    const webhookOrder = payload.order?.entity;
 
-    if (!payment || !order) {
+    if (!webhookPayment || !webhookOrder) {
       throw new Error('Invalid payment.captured payload');
+    }
+    const paymentId = String(webhookPayment.id || '').trim();
+    const orderId = String(webhookOrder.id || '').trim();
+    if (!paymentId || !orderId) {
+      throw new Error('Invalid payment.captured identifiers');
+    }
+
+    const paymentResult = await getPaymentDetails(paymentId, paymentEnvironment);
+    if (!paymentResult.success) {
+      throw new Error(paymentResult.error || 'Could not verify Razorpay payment');
+    }
+    const orderResult = await getOrderDetails(orderId, paymentEnvironment);
+    if (!orderResult.success || !orderResult.order) {
+      throw new Error(orderResult.error || 'Could not verify Razorpay order');
+    }
+    const verified = validateCapturedRazorpayPayment({
+      payment: paymentResult.payment,
+      order: orderResult.order,
+      expectedPaymentId: paymentId,
+      expectedOrderId: orderId,
+    });
+    if (!verified.success) {
+      throw new Error(verified.error);
     }
 
     logger.info('✅ Payment captured', {
-      orderId: order.id,
-      paymentId: payment.id,
-      amount: payment.amount,
+      orderId,
+      paymentId,
+      amount: verified.payment.amount,
     });
 
-    // Update escrow with payment entity so razorpayPaymentData is stored (sanitized)
-    await updateEscrowOnPaymentCapture(
-      order.id,
-      payment.id,
+    const captureResult = await updateEscrowOnPaymentCapture(
+      orderId,
+      paymentId,
       'captured',
-      payment
+      verified.payment,
+      { captureAuthoritativelyVerified: true },
     );
+    if (!captureResult.success) {
+      throw new Error(captureResult.error || 'Failed to persist verified capture');
+    }
   } catch (error: any) {
     logger.error('❌ Error handling payment.captured:', error);
     throw error;
@@ -307,22 +340,61 @@ async function handlePaymentFailed(payload: any): Promise<void> {
 /**
  * Handle order.paid event (all payments captured)
  */
-async function handleOrderPaid(payload: any): Promise<void> {
+async function handleOrderPaid(
+  payload: any,
+  paymentEnvironment: PaymentEnvironment,
+): Promise<void> {
   try {
     const order = payload.order?.entity;
 
     if (!order) {
       throw new Error('Invalid order.paid payload');
     }
+    const orderId = String(order.id || '').trim();
+    if (!orderId) {
+      throw new Error('Invalid order.paid order ID');
+    }
 
     logger.info('✅ Order fully paid', {
-      orderId: order.id,
+      orderId,
       amount: order.amount,
       amountPaid: order.amount_paid,
     });
 
-    // Order is fully paid - escrow should already be updated by payment.captured event
-    // This is just for logging/confirmation
+    const webhookPayment = payload.payment?.entity;
+    if (webhookPayment?.id) {
+      await handlePaymentCaptured(
+        { payment: { entity: webhookPayment }, order: { entity: order } },
+        paymentEnvironment,
+      );
+      return;
+    }
+
+    const orderResult = await getOrderDetails(orderId, paymentEnvironment);
+    if (!orderResult.success || !orderResult.order) {
+      throw new Error(orderResult.error || 'Could not verify Razorpay order');
+    }
+    const razorpay = getPaymentClient(paymentEnvironment);
+    const paymentsResult = await razorpay.orders.fetchPayments(orderId);
+    const payments = Array.isArray((paymentsResult as any)?.items)
+      ? ((paymentsResult as any).items as unknown[])
+      : [];
+    const expectedAmount = Number((orderResult.order as any).amount);
+    const paymentId = selectRazorpayPaymentIdFromOrderPayments(
+      payments,
+      orderId,
+      expectedAmount,
+    );
+    if (!paymentId) {
+      throw new Error('No captured Razorpay payment found for paid order');
+    }
+    await handlePaymentCaptured(
+      {
+        payment: { entity: { id: paymentId, order_id: orderId } },
+        order: { entity: orderResult.order },
+      },
+      paymentEnvironment,
+    );
   } catch (error: any) {
     logger.error('❌ Error handling order.paid:', error);
     throw error;

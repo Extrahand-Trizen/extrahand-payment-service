@@ -5,7 +5,9 @@ import { ensurePostgresReady, isPostgresConnected } from '../config/database';
 import { REVIEW_ORDER_ID_PREFIX } from '../utils/reviewBypass';
 import {
   getOperationsBookingEscrowLinkError,
-  getOperationsBookingPendingEscrowReassignmentError,
+  getOperationsBookingCouponFlagError,
+  getOperationsBookingEscrowReassignmentError,
+  isEligibleOperationsBookingCouponRedemption,
   isReassignablePendingOperationsTransaction,
   isReusableOperationsBookingEscrow,
   isReusableOperationsBookingTransaction,
@@ -1978,7 +1980,10 @@ export async function updateEscrowOnPaymentCapture(
   razorpayPaymentId: string,
   paymentStatus: 'authorized' | 'captured' | 'failed',
   razorpayPaymentData?: any, // Optional: Razorpay payment response
-  options: { fastVerification?: boolean } = {},
+  options: {
+    fastVerification?: boolean;
+    captureAuthoritativelyVerified?: boolean;
+  } = {},
 ): Promise<{
   success: boolean;
   escrow?: any;
@@ -2011,13 +2016,34 @@ export async function updateEscrowOnPaymentCapture(
     if (!postgresEscrow) {
       return { success: false, error: 'Escrow not found' };
     }
-
     let existingEscrow = postgresEscrow;
 
     // Sanitize payment data if provided
     const sanitizedPaymentData = razorpayPaymentData 
       ? sanitizeRazorpayPaymentData(razorpayPaymentData)
       : null;
+    if (paymentStatus === 'captured' && options.captureAuthoritativelyVerified) {
+      const verifiedPayment =
+        sanitizedPaymentData && typeof sanitizedPaymentData === 'object'
+          ? sanitizedPaymentData as Record<string, unknown>
+          : null;
+      if (
+        !verifiedPayment ||
+        String(verifiedPayment.id || '').trim() !== razorpayPaymentId ||
+        String(verifiedPayment.order_id || '').trim() !== razorpayOrderId ||
+        String(verifiedPayment.status || '').toLowerCase() !== 'captured' ||
+        verifiedPayment.captured !== true ||
+        String(verifiedPayment.currency || '').toUpperCase() !== 'INR' ||
+        String(postgresEscrow.currency || '').toUpperCase() !== 'INR' ||
+        Number(verifiedPayment.amount) !== Number(postgresEscrow.amount) ||
+        Number(verifiedPayment.amount_refunded || 0) !== 0
+      ) {
+        return {
+          success: false,
+          error: 'Captured payment could not be verified against this escrow',
+        };
+      }
+    }
 
     // Recurring visit captures are bound (or rejected as duplicates) under the visit lock.
     const visitCaptureScope =
@@ -2065,6 +2091,50 @@ export async function updateEscrowOnPaymentCapture(
       existingEscrow.paymentStatus === 'captured' &&
       existingEscrow.razorpayPaymentId === razorpayPaymentId
     ) {
+      if (razorpayPaymentId && razorpayPaymentId !== 'unknown') {
+        const paymentMethod =
+          sanitizedPaymentData &&
+          typeof (sanitizedPaymentData as Record<string, unknown>).method === 'string'
+            ? String((sanitizedPaymentData as Record<string, unknown>).method)
+            : null;
+        await prisma.transaction.upsert({
+          where: { razorpayPaymentId },
+          create: {
+            userId: existingEscrow.posterUid,
+            taskId: existingEscrow.taskId,
+            razorpayOrderId,
+            razorpayPaymentId,
+            amount: existingEscrow.amountInRupees,
+            currency: existingEscrow.currency || 'INR',
+            status: 'captured',
+            paymentMethod,
+            metadata: sanitizedPaymentData
+              ? { payment: sanitizedPaymentData as Prisma.InputJsonValue }
+              : undefined,
+          },
+          update: {
+            taskId: existingEscrow.taskId,
+            razorpayOrderId,
+            amount: existingEscrow.amountInRupees,
+            currency: existingEscrow.currency || 'INR',
+            status: 'captured',
+            paymentMethod: paymentMethod ?? undefined,
+            metadata: sanitizedPaymentData
+              ? { payment: sanitizedPaymentData as Prisma.InputJsonValue }
+              : undefined,
+          },
+        });
+      }
+      const bookingOrderId = resolveEscrowBookingOrderId(existingEscrow);
+      if (bookingOrderId) {
+        await enqueueBookNowPaymentCapturedCallback({
+          bookingOrderId,
+          escrowId: existingEscrow.escrowId,
+          razorpayOrderId,
+          taskId: existingEscrow.taskId,
+          razorpayPaymentId,
+        });
+      }
       if (options.fastVerification) {
         void redeemCustomerCoinsOnEscrowCapture(postgresEscrow);
         const redemptionId = readCouponRedemptionIdFromEscrow(postgresEscrow);
@@ -2209,6 +2279,7 @@ export async function updateEscrowOnPaymentCapture(
         escrowId: postgresEscrow.escrowId,
         razorpayOrderId,
         taskId: postgresEscrow.taskId,
+        razorpayPaymentId,
       }).catch((error: unknown) => {
         capturedBookingCallbackError = error;
       });
@@ -2648,6 +2719,50 @@ export async function getEscrowByBookingOrderId(bookingOrderId: string): Promise
   }
 }
 
+export async function getEscrowByRazorpayPaymentId(
+  paymentId: string,
+  posterUid: string,
+): Promise<any | null> {
+  const normalizedPaymentId = String(paymentId || '').trim();
+  const normalizedPosterUid = String(posterUid || '').trim();
+  if (!normalizedPaymentId.startsWith('pay_') || !normalizedPosterUid) {
+    return null;
+  }
+
+  try {
+    if (!isPostgresConnected()) return null;
+
+    let escrow = await prisma.escrow.findFirst({
+      where: {
+        razorpayPaymentId: normalizedPaymentId,
+        posterUid: normalizedPosterUid,
+      },
+    });
+    if (!escrow) {
+      const environment = await resolvePaymentEnvironment(normalizedPosterUid);
+      const payment = await getPaymentDetails(normalizedPaymentId, environment);
+      if (!payment.success) return null;
+      const orderId = String(payment.payment.order_id || '').trim();
+      if (!orderId) return null;
+      const matchingEscrows = await prisma.escrow.findMany({
+        where: { razorpayOrderId: orderId, posterUid: normalizedPosterUid },
+        take: 2,
+      });
+      if (matchingEscrows.length !== 1) return null;
+      escrow = matchingEscrows[0];
+    }
+
+    return await convertPostgresEscrowToFrontendFormat(escrow);
+  } catch (error) {
+    logger.warn('Failed to get escrow by Razorpay payment ID', {
+      paymentId: normalizedPaymentId,
+      posterUid: normalizedPosterUid,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
 /** Per-visit escrow lookup for recurring v2 (metadata.visitId). */
 export async function getEscrowByTaskIdAndVisitId(
   taskId: string,
@@ -3081,12 +3196,116 @@ export async function linkRealTaskIdToBookingEscrow(params: {
   }
 }
 
+async function validateOperationsBookingEscrowCharge(params: {
+  escrowAmountInPaise: number;
+  metadata: Record<string, unknown>;
+  posterUid: string;
+  paymentStatus: string | null;
+  couponApplied?: boolean;
+  expectedAmountInPaise?: number;
+}): Promise<string | null> {
+  const expectedAmount = params.expectedAmountInPaise;
+  if (!Number.isSafeInteger(expectedAmount) || Number(expectedAmount) <= 0) {
+    return 'Server-calculated booking total is required to link this payment';
+  }
+
+  const metadata = params.metadata;
+  const couponRedemptionId = String(metadata.couponRedemptionId || '').trim();
+  const couponCode = String(metadata.couponCode || '').trim().toUpperCase();
+  const couponId = String(metadata.couponId || '').trim();
+  const couponDiscount = Number(metadata.couponDiscount);
+  const totalBeforeCoupon = Number(metadata.totalBeforeCoupon);
+  const totalAfterCoupon = Number(metadata.totalAfterCoupon);
+  const hasCouponMetadata = Boolean(
+    couponRedemptionId ||
+      couponCode ||
+      couponId ||
+      metadata.couponDiscount != null ||
+      metadata.totalBeforeCoupon != null ||
+      metadata.totalAfterCoupon != null,
+  );
+  const couponFlagError = getOperationsBookingCouponFlagError({
+    couponApplied: params.couponApplied,
+    hasCouponMetadata,
+  });
+  if (couponFlagError) {
+    return couponFlagError;
+  }
+  const coinDiscount = readPendingCustomerCoinDiscountRupees(metadata);
+  if (coinDiscount.gt(0)) {
+    return 'Payments using customer coins cannot be reassigned to a new booking';
+  }
+
+  if (!hasCouponMetadata) {
+    return params.escrowAmountInPaise === expectedAmount
+      ? null
+      : 'Payment amount does not match the GST-inclusive booking total';
+  }
+
+  const toPaise = (value: number) =>
+    Number.isFinite(value) && value >= 0 ? Math.round(value * 100) : Number.NaN;
+  const expectedFinalAmount = toPaise(totalAfterCoupon);
+  if (
+    !couponRedemptionId ||
+    !couponCode ||
+    !couponId ||
+    !Number.isFinite(couponDiscount) ||
+    couponDiscount <= 0 ||
+    toPaise(totalBeforeCoupon) !== expectedAmount ||
+    expectedFinalAmount !== params.escrowAmountInPaise
+  ) {
+    return 'Coupon payment details are incomplete or do not match the booking total';
+  }
+
+  const breakdown =
+    metadata.amountBreakdown &&
+    typeof metadata.amountBreakdown === 'object' &&
+    !Array.isArray(metadata.amountBreakdown)
+      ? (metadata.amountBreakdown as Record<string, unknown>)
+      : {};
+  const finalPayable = Number(breakdown.finalPayableAmount);
+  if (
+    Number.isFinite(finalPayable) &&
+    toPaise(finalPayable) !== expectedFinalAmount
+  ) {
+    return 'Coupon payment includes an additional discount that cannot be verified';
+  }
+
+  const redemptionResult = await CouponClient.getRedemption(
+    couponRedemptionId,
+    params.posterUid,
+  );
+  const redemption = redemptionResult.redemption;
+  if (
+    !redemptionResult.success ||
+    !redemption ||
+    redemption.userId !== params.posterUid ||
+    redemption.couponCode.trim().toUpperCase() !== couponCode ||
+    redemption.couponId !== couponId ||
+    !isEligibleOperationsBookingCouponRedemption({
+      status: redemption.status,
+      paymentStatus: params.paymentStatus,
+      expiresAt: redemption.expiresAt,
+    }) ||
+    !Number.isFinite(redemption.discountAmount) ||
+    Math.round(redemption.discountAmount * 100) !== Math.round(couponDiscount * 100)
+  ) {
+    return 'Original coupon redemption could not be verified for this customer and payment';
+  }
+
+  return null;
+}
+
 export async function linkExistingOperationsBookingEscrow(params: {
   escrowId: string;
   bookingOrderId: string;
   posterUid: string;
   taskId: string;
   linkedByAdminId: string;
+  expectedAmountInPaise?: number;
+  couponApplied?: boolean;
+  allowVerifiedSourceAssociation?: boolean;
+  allowOrphanedCapturedPayment?: boolean;
   replaceDestinationEscrowId?: string;
   destinationTaskIds?: string[];
   expectedCurrentBookingOrderId?: string | null;
@@ -3139,7 +3358,7 @@ export async function linkExistingOperationsBookingEscrow(params: {
       return { success: false, error: 'Razorpay payment has no associated order' };
     }
     const matchingEscrows = await prisma.escrow.findMany({
-      where: { razorpayOrderId },
+      where: { razorpayOrderId, posterUid },
       take: 2,
     });
     if (matchingEscrows.length > 1) {
@@ -3190,7 +3409,29 @@ export async function linkExistingOperationsBookingEscrow(params: {
         )
         .filter(Boolean)
     : [];
-  const pendingReassignmentError = getOperationsBookingPendingEscrowReassignmentError({
+  const destinationTaskIds = new Set([
+    taskId,
+    ...(params.lineItemTaskIds || []).map((item) =>
+      String(item.taskId || '').trim(),
+    ),
+  ]);
+  const paymentAssociationMatchesTarget =
+    existing.bookingOrderId === bookingOrderId ||
+    [existing.taskId, ...associatedTaskIds].some((id) =>
+      destinationTaskIds.has(id),
+    );
+  const chargeError = await validateOperationsBookingEscrowCharge({
+    escrowAmountInPaise: existing.amount.toNumber(),
+    metadata: oldMetadata,
+    posterUid,
+    paymentStatus: existing.paymentStatus,
+    couponApplied: params.couponApplied,
+    expectedAmountInPaise: params.expectedAmountInPaise,
+  });
+  if (chargeError) {
+    return { success: false, error: chargeError };
+  }
+  const pendingReassignmentError = getOperationsBookingEscrowReassignmentError({
     escrow: {
       posterUid: existing.posterUid,
       paymentStatus: existing.paymentStatus,
@@ -3207,6 +3448,8 @@ export async function linkExistingOperationsBookingEscrow(params: {
     },
     posterUid,
     bookingOrderId,
+    allowVerifiedSourceAssociation: params.allowVerifiedSourceAssociation,
+    allowOrphanedCapturedPayment: params.allowOrphanedCapturedPayment,
     allowedTaskIds: [
       taskId,
       ...(params.lineItemTaskIds || []).map((item) => String(item.taskId || '').trim()),
@@ -3245,19 +3488,26 @@ export async function linkExistingOperationsBookingEscrow(params: {
     const notedCustomerUid = String(
       razorpayNotes.posterUid || razorpayNotes.customerUid || razorpayNotes.userId || '',
     ).trim();
+    const razorpayPaymentStatus = String(razorpayPayment.status || '').toLowerCase();
+    const isRazorpayCaptured =
+      razorpayPayment.captured === true && razorpayPaymentStatus === 'captured';
+    const isRazorpayPending =
+      !razorpayPayment.captured &&
+      ['created', 'authorized'].includes(razorpayPaymentStatus);
     if (
       String(razorpayPayment.order_id || '') !== existing.razorpayOrderId ||
       String(razorpayPayment.currency || '').toUpperCase() !== 'INR' ||
       Number(razorpayPayment.amount_refunded || 0) > 0 ||
-      razorpayPayment.captured === true ||
-      !['created', 'authorized'].includes(
-        String(razorpayPayment.status || '').toLowerCase(),
-      ) ||
-      (notedCustomerUid && notedCustomerUid !== posterUid)
+      Number(razorpayPayment.amount) !== existing.amount.toNumber() ||
+      (!isRazorpayPending && !isRazorpayCaptured) ||
+      (notedCustomerUid && notedCustomerUid !== posterUid) ||
+      (isRazorpayCaptured &&
+        !params.allowOrphanedCapturedPayment &&
+        !paymentAssociationMatchesTarget)
     ) {
       return {
         success: false,
-        error: 'Razorpay payment is not pending for this customer and order',
+        error: 'Razorpay payment is not eligible for this customer, amount, and booking',
       };
     }
 
@@ -3308,7 +3558,7 @@ export async function linkExistingOperationsBookingEscrow(params: {
       const destinationTaskIds = (params.destinationTaskIds || [])
         .map((id) => String(id || '').trim())
         .filter(Boolean);
-      const competingPendingError = getOperationsBookingPendingEscrowReassignmentError({
+      const competingPendingError = getOperationsBookingEscrowReassignmentError({
         escrow: {
           posterUid: competingTargetEscrow.posterUid,
           paymentStatus: competingTargetEscrow.paymentStatus,
@@ -3454,6 +3704,15 @@ export async function linkExistingOperationsBookingEscrow(params: {
           posterUid,
           orderId: existing.razorpayOrderId,
           paymentId,
+          allowedTaskIds: [
+            taskId,
+            ...(params.lineItemTaskIds || []).map((item) =>
+              String(item.taskId || '').trim(),
+            ),
+          ],
+          allowVerifiedSourceAssociation: params.allowVerifiedSourceAssociation,
+          allowOrphanedCapturedPayment: params.allowOrphanedCapturedPayment,
+          allowCapturedForTargetAssociation: paymentAssociationMatchesTarget,
         }))
     ) {
       return {
@@ -3552,8 +3811,8 @@ export async function linkExistingOperationsBookingEscrow(params: {
             bookingOrderId: oldBookingOrderId,
             posterUid,
             amount: existing.amount,
-            status: 'pending',
-            paymentStatus: 'pending',
+            status: isRazorpayCaptured ? 'held' : 'pending',
+            paymentStatus: isRazorpayCaptured ? 'captured' : 'pending',
             refundedAt: null,
             razorpayPaymentId: existing.razorpayPaymentId,
           },
@@ -3576,7 +3835,7 @@ export async function linkExistingOperationsBookingEscrow(params: {
           },
         });
         if (updateResult.count !== 1) {
-          throw new Error('Pending escrow changed during reassignment; refresh and try again');
+          throw new Error('Escrow changed during reassignment; refresh and try again');
         }
 
         if (transactions.length === 1) {
@@ -3596,7 +3855,7 @@ export async function linkExistingOperationsBookingEscrow(params: {
             action: 'updated',
             actorId: linkedByAdminId,
             actorType: 'admin',
-            source: 'operations-booking-pending-payment-reassignment',
+            source: 'operations-booking-payment-reassignment',
             oldValue: {
               bookingOrderId: oldBookingOrderId,
               taskId: oldTaskId,
@@ -3617,7 +3876,7 @@ export async function linkExistingOperationsBookingEscrow(params: {
         return tx.escrow.findUnique({ where: { id: existing.id } });
       });
     } catch (error) {
-      logger.warn('Pending operations escrow reassignment failed', {
+      logger.warn('Operations booking escrow reassignment failed', {
         escrowId: existing.escrowId,
         bookingOrderId,
         linkedByAdminId,
@@ -3630,6 +3889,26 @@ export async function linkExistingOperationsBookingEscrow(params: {
     }
     if (!updatedEscrow) {
       return { success: false, error: 'Escrow not found after reassignment' };
+    }
+    if (isRazorpayCaptured && existing.paymentStatus !== 'captured') {
+      const captureResult = await updateEscrowOnPaymentCapture(
+        existing.razorpayOrderId,
+        paymentId,
+        'captured',
+        razorpayPayment,
+      );
+      if (!captureResult.success) {
+        return {
+          success: false,
+          error:
+            captureResult.error ||
+            'Payment was captured, but its booking status could not be synchronized',
+        };
+      }
+      updatedEscrow = await prisma.escrow.findUnique({ where: { id: existing.id } });
+      if (!updatedEscrow) {
+        return { success: false, error: 'Escrow not found after capture synchronization' };
+      }
     }
     return {
       success: true,

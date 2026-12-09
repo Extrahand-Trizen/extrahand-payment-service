@@ -14,10 +14,28 @@ type CallbackParams = {
   escrowId: string;
   razorpayOrderId: string;
   taskId: string;
+  razorpayPaymentId?: string;
 };
 
-function callbackJobId(escrowId: string): string {
+export function callbackJobId(escrowId: string): string {
   return `book_now_payment_captured_${escrowId}`;
+}
+
+export function isConfirmedTaskServiceCaptureResult(result: {
+  success?: boolean;
+  tasks?: unknown[];
+}): boolean {
+  return (
+    result.success === true &&
+    Array.isArray(result.tasks) &&
+    result.tasks.length > 0
+  );
+}
+
+export function reconciliationAttemptCount(payload: unknown): number {
+  if (!payload || typeof payload !== 'object') return 0;
+  const count = Number((payload as Record<string, unknown>).reconciliationAttemptCount);
+  return Number.isSafeInteger(count) && count > 0 ? count : 0;
 }
 
 function errorDetails(error: unknown): { status: number; message: string } {
@@ -64,7 +82,9 @@ async function processCallbackJob(jobId: string): Promise<void> {
 
   try {
     const result = await TaskServiceClient.notifyBookingPaymentCaptured(payload);
-    if (!result.success) throw new Error(result.error || 'Task service rejected payment callback');
+    if (!isConfirmedTaskServiceCaptureResult(result)) {
+      throw new Error(result.error || 'Task service did not confirm booking materialization');
+    }
 
     if (Array.isArray(result.tasks) && result.tasks.length > 0) {
       const firstTask = result.tasks[0] as Record<string, unknown> | string;
@@ -168,7 +188,7 @@ export async function enqueueBookNowPaymentCapturedCallback(
   params: CallbackParams,
 ): Promise<void> {
   const jobId = callbackJobId(params.escrowId);
-  await prisma.jobQueue.upsert({
+  const job = await prisma.jobQueue.upsert({
     where: { jobId },
     create: {
       jobId,
@@ -181,14 +201,115 @@ export async function enqueueBookNowPaymentCapturedCallback(
       nextRetryAt: new Date(),
       priority: 10,
     },
-    update: {},
+    update: {
+      payload: params as Prisma.InputJsonValue,
+    },
   });
+  if (job.status === 'completed' || job.status === 'failed') {
+    await prisma.jobQueue.updateMany({
+      where: { jobId, status: job.status },
+      data: {
+        payload: params as Prisma.InputJsonValue,
+        status: 'pending',
+        attemptCount: 0,
+        lastError: null,
+        nextRetryAt: new Date(),
+        completedAt: null,
+      },
+    });
+  }
   void processCallbackJob(jobId).catch((error) => {
     logger.error('Book Now payment callback worker failed unexpectedly', {
       jobId,
       error: error instanceof Error ? error.message : String(error),
     });
   });
+}
+
+const MAX_RECONCILIATION_ATTEMPTS = 3;
+
+export async function reconcileCapturedBookNowCallbacks(limit = 50): Promise<{
+  scanned: number;
+  enqueued: number;
+  retried: number;
+  exhausted: number;
+}> {
+  const boundedLimit =
+    Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 250) : 50;
+  const escrows = await prisma.escrow.findMany({
+    where: {
+      paymentStatus: 'captured',
+      status: 'held',
+      bookingOrderId: { not: null },
+    },
+    orderBy: { updatedAt: 'asc' },
+    take: boundedLimit,
+  });
+
+  let enqueued = 0;
+  let retried = 0;
+  let exhausted = 0;
+  for (const escrow of escrows) {
+    const bookingOrderId = String(escrow.bookingOrderId || '').trim();
+    if (!bookingOrderId) continue;
+    const params: CallbackParams = {
+      bookingOrderId,
+      escrowId: escrow.escrowId,
+      razorpayOrderId: escrow.razorpayOrderId,
+      taskId: escrow.taskId,
+      ...(escrow.razorpayPaymentId
+        ? { razorpayPaymentId: escrow.razorpayPaymentId }
+        : {}),
+    };
+    const jobId = callbackJobId(escrow.escrowId);
+    const job = await prisma.jobQueue.findUnique({ where: { jobId } });
+    if (!job) {
+      await enqueueBookNowPaymentCapturedCallback(params);
+      enqueued += 1;
+      continue;
+    }
+    if (job.status === 'completed') continue;
+    if (job.status !== 'failed') continue;
+
+    const count = reconciliationAttemptCount(job.payload);
+    if (count >= MAX_RECONCILIATION_ATTEMPTS) {
+      exhausted += 1;
+      logger.error('[BookNowCallbackReconciliation] Callback permanently unresolved', {
+        jobId,
+        bookingOrderId,
+        escrowId: escrow.escrowId,
+        reconciliationAttemptCount: count,
+      });
+      continue;
+    }
+
+    const reconciledPayload = {
+      ...params,
+      reconciliationAttemptCount: count + 1,
+    };
+    const claimed = await prisma.jobQueue.updateMany({
+      where: { jobId, status: 'failed' },
+      data: {
+        payload: reconciledPayload as Prisma.InputJsonValue,
+        status: 'pending',
+        attemptCount: 0,
+        lastError: null,
+        nextRetryAt: new Date(),
+        completedAt: null,
+      },
+    });
+    if (claimed.count === 1) {
+      retried += 1;
+      void processCallbackJob(jobId).catch((error) => {
+        logger.error('[BookNowCallbackReconciliation] Retry failed unexpectedly', {
+          jobId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+  }
+
+  return { scanned: escrows.length, enqueued, retried, exhausted };
 }
 
 let workerTimer: ReturnType<typeof setInterval> | null = null;

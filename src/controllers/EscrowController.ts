@@ -10,6 +10,7 @@ import {
   linkRealTaskIdToBookingEscrow,
   linkExistingOperationsBookingEscrow,
   getEscrowStatus,
+  getEscrowByRazorpayPaymentId as loadEscrowByRazorpayPaymentId,
   getEscrowByTaskId,
   getEscrowByTaskIdAndVisitId,
   getEscrowByBookingOrderId,
@@ -479,6 +480,10 @@ export class EscrowController {
       posterUid,
       taskId,
       linkedByAdminId,
+      expectedAmountInPaise,
+      couponApplied,
+      allowVerifiedSourceAssociation,
+      allowOrphanedCapturedPayment,
       replaceDestinationEscrowId,
       destinationTaskIds,
       expectedCurrentBookingOrderId,
@@ -501,7 +506,15 @@ export class EscrowController {
         expectedCurrentBookingOrderId !== null &&
         typeof expectedCurrentBookingOrderId !== 'string') ||
       (expectedCurrentTaskId !== undefined &&
-        typeof expectedCurrentTaskId !== 'string')
+        typeof expectedCurrentTaskId !== 'string') ||
+      (expectedAmountInPaise !== undefined &&
+        (!Number.isSafeInteger(expectedAmountInPaise) ||
+          expectedAmountInPaise <= 0)) ||
+      (couponApplied !== undefined && typeof couponApplied !== 'boolean') ||
+      (allowVerifiedSourceAssociation !== undefined &&
+        typeof allowVerifiedSourceAssociation !== 'boolean') ||
+      (allowOrphanedCapturedPayment !== undefined &&
+        typeof allowOrphanedCapturedPayment !== 'boolean')
     ) {
       throw new BadRequestError(
         'bookingOrderId, posterUid, taskId, and linkedByAdminId are required',
@@ -514,6 +527,10 @@ export class EscrowController {
       posterUid,
       taskId,
       linkedByAdminId,
+      expectedAmountInPaise,
+      couponApplied,
+      allowVerifiedSourceAssociation,
+      allowOrphanedCapturedPayment,
       replaceDestinationEscrowId,
       destinationTaskIds,
       expectedCurrentBookingOrderId,
@@ -550,6 +567,25 @@ export class EscrowController {
       success: true,
       escrow: result.escrow,
     });
+  }
+
+  static async getEscrowByRazorpayPaymentId(
+    req: Request,
+    res: Response,
+  ): Promise<void> {
+    const posterUid = String(req.headers['x-user-id'] || '').trim();
+    if (!posterUid) {
+      throw new BadRequestError('Customer ID is required to load payment details');
+    }
+    const escrow = await loadEscrowByRazorpayPaymentId(
+      req.params.paymentId,
+      posterUid,
+    );
+    if (!escrow) {
+      throw new NotFoundError('Escrow for this Razorpay payment was not found');
+    }
+
+    res.json({ success: true, escrow });
   }
 
   /**

@@ -3,6 +3,7 @@ import { prisma, runWithPaymentDatabase } from '../config/prisma';
 import logger from '../config/logger';
 import { TaskServiceClient } from '../clients/TaskServiceClient';
 import { repairCapturedPaymentRecords } from './capturedPaymentRecordService';
+import { bookNowPaymentDatabaseContexts } from './bookNowPaymentDatabaseContexts';
 
 const JOB_TYPE = 'book_now_payment_captured_callback';
 const MAX_ATTEMPTS = 10;
@@ -474,13 +475,20 @@ export function startBookNowPaymentCallbackWorker(): void {
           });
           await Promise.all(dueJobs.map(({ jobId }) => processCallbackJob(jobId)));
         };
-        const useDevelopmentDatabase = ['true', '1'].includes(
-          String(process.env.USE_DEV_POSTGRES || '').toLowerCase(),
-        );
-        if (useDevelopmentDatabase) {
-          await runWithPaymentDatabase('development', 'test', undefined, pollDueJobs);
-        } else {
-          await pollDueJobs();
+        for (const context of bookNowPaymentDatabaseContexts()) {
+          try {
+            await runWithPaymentDatabase(
+              context.databaseEnvironment,
+              context.paymentEnvironment,
+              undefined,
+              pollDueJobs,
+            );
+          } catch (error) {
+            logger.error('Book Now payment callback queue poll failed', {
+              databaseEnvironment: context.databaseEnvironment,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
         }
       } catch (error) {
         logger.error('Book Now payment callback queue poll failed', {

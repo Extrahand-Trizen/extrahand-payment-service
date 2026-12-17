@@ -7,6 +7,7 @@ import {
   pendingBookNowPaymentRecoveryEnabled,
   reconcilePendingBookNowPayments,
 } from './bookNowPendingPaymentRecovery';
+import { bookNowPaymentDatabaseContexts } from './bookNowPaymentDatabaseContexts';
 
 let running = false;
 let task: ReturnType<typeof cron.schedule> | null = null;
@@ -42,49 +43,75 @@ export async function runBookNowPaymentReconciliationOnce(): Promise<{
   if (!isPostgresConnected()) return { skipped: true };
   running = true;
   try {
-    const reconciled = await reconcileCapturedBookNowCallbacks(50);
-    let pendingRecovery:
-      | Awaited<ReturnType<typeof reconcilePendingBookNowPayments>>
-      | undefined;
-    if (pendingBookNowPaymentRecoveryEnabled()) {
-      const useDevelopmentDatabase = ['true', '1'].includes(
-        String(process.env.USE_DEV_POSTGRES || '').toLowerCase(),
-      );
-      pendingRecovery = await runWithPaymentDatabase(
-        useDevelopmentDatabase ? 'development' : 'production',
-        useDevelopmentDatabase ? 'test' : 'live',
-        undefined,
-        () => reconcilePendingBookNowPayments(10),
-      );
+    const total = {
+      scanned: 0,
+      enqueued: 0,
+      retried: 0,
+      exhausted: 0,
+      financialErrors: 0,
+      pendingScanned: 0,
+      verifiedCaptured: 0,
+      verificationErrors: 0,
+    };
+    const contexts = bookNowPaymentDatabaseContexts();
+    let completedContexts = 0;
+    let lastError = '';
+
+    for (const context of contexts) {
+      try {
+        const result = await runWithPaymentDatabase(
+          context.databaseEnvironment,
+          context.paymentEnvironment,
+          undefined,
+          async () => {
+            const reconciled = await reconcileCapturedBookNowCallbacks(50);
+            const pendingRecovery = pendingBookNowPaymentRecoveryEnabled()
+              ? await reconcilePendingBookNowPayments(10)
+              : undefined;
+            return { reconciled, pendingRecovery };
+          },
+        );
+        completedContexts += 1;
+        total.scanned += result.reconciled.scanned;
+        total.enqueued += result.reconciled.enqueued;
+        total.retried += result.reconciled.retried;
+        total.exhausted += result.reconciled.exhausted;
+        total.financialErrors += result.reconciled.financialErrors;
+        total.pendingScanned += result.pendingRecovery?.scanned || 0;
+        total.verifiedCaptured += result.pendingRecovery?.verifiedCaptured || 0;
+        total.verificationErrors += result.pendingRecovery?.errors || 0;
+
+        if (result.pendingRecovery?.scanned) {
+          logger.info('[BookNowPendingPaymentRecovery] Scan complete', {
+            databaseEnvironment: context.databaseEnvironment,
+            ...result.pendingRecovery,
+          });
+        }
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : String(error);
+        logger.error('[BookNowPaymentReconciliation] Database scan failed', {
+          databaseEnvironment: context.databaseEnvironment,
+          error: lastError,
+        });
+      }
+    }
+
+    if (completedContexts === 0) {
+      return { skipped: false, error: lastError || 'No payment database scan completed' };
     }
     if (
-      reconciled.enqueued ||
-      reconciled.retried ||
-      reconciled.exhausted ||
-      reconciled.financialErrors ||
-      pendingRecovery?.verifiedCaptured ||
-      pendingRecovery?.errors
+      total.enqueued ||
+      total.retried ||
+      total.exhausted ||
+      total.financialErrors ||
+      total.verifiedCaptured ||
+      total.verificationErrors
     ) {
-      logger.warn('[BookNowPaymentReconciliation] Run complete', {
-        ...reconciled,
-        pendingRecovery,
-      });
-    }
-    if (pendingRecovery?.scanned) {
-      logger.info('[BookNowPendingPaymentRecovery] Scan complete', {
-        scanned: pendingRecovery.scanned,
-        verifiedCaptured: pendingRecovery.verifiedCaptured,
-        errors: pendingRecovery.errors,
-      });
+      logger.warn('[BookNowPaymentReconciliation] Run complete', total);
     }
     return {
       skipped: false,
-      reconciled: {
-        ...reconciled,
-        pendingScanned: pendingRecovery?.scanned || 0,
-        verifiedCaptured: pendingRecovery?.verifiedCaptured || 0,
-        verificationErrors: pendingRecovery?.errors || 0,
-      },
+      reconciled: total,
     };
   } catch (error: any) {
     logger.error('[BookNowPaymentReconciliation] Run failed', {

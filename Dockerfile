@@ -9,6 +9,8 @@ WORKDIR /app
 
 # Require lockfile — fail the build if package-lock.json is missing/out of sync.
 COPY package.json package-lock.json ./
+COPY prisma.config.ts ./
+COPY prisma ./prisma
 RUN npm ci --no-audit --no-fund
 
 # Stage 2: Build

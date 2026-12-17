@@ -39,7 +39,8 @@ ENV NODE_ENV=production
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
+# Prisma Client is generated in the build stage and copied below.
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund && npm cache clean --force
 
 COPY prisma ./prisma
 # Generated client lands in @prisma/client (and .prisma) — copy both from build.

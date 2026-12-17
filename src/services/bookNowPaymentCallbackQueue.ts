@@ -1,7 +1,8 @@
 import { Prisma } from '@prisma/client';
-import { prisma } from '../config/prisma';
+import { prisma, runWithPaymentDatabase } from '../config/prisma';
 import logger from '../config/logger';
 import { TaskServiceClient } from '../clients/TaskServiceClient';
+import { repairCapturedPaymentRecords } from './capturedPaymentRecordService';
 
 const JOB_TYPE = 'book_now_payment_captured_callback';
 const MAX_ATTEMPTS = 10;
@@ -17,18 +18,58 @@ type CallbackParams = {
   razorpayPaymentId?: string;
 };
 
+type TaskServiceCaptureResult = {
+  success?: boolean;
+  bookingOrderId?: string;
+  paymentConfirmationStatus?: string;
+  expectedBookingLines?: number;
+  requiredTaskCount?: number;
+  deferredLineCount?: number;
+  materializedTaskCount?: number;
+  allRequiredLinesMaterialized?: boolean;
+  taskIds?: string[];
+  taskLines?: Array<{
+    checkoutLineIndex: number;
+    bookingItemId: string;
+    taskId: string;
+  }>;
+  tasks?: unknown[];
+  error?: string;
+};
+
 export function callbackJobId(escrowId: string): string {
   return `book_now_payment_captured_${escrowId}`;
 }
 
-export function isConfirmedTaskServiceCaptureResult(result: {
-  success?: boolean;
-  tasks?: unknown[];
-}): boolean {
+export function isConfirmedTaskServiceCaptureResult(
+  result: TaskServiceCaptureResult,
+  expectedBookingOrderId?: string,
+): boolean {
+  const expectedBookingLines = Number(result.expectedBookingLines);
+  const requiredTaskCount = Number(result.requiredTaskCount);
+  const deferredLineCount = Number(result.deferredLineCount);
+  const materializedTaskCount = Number(result.materializedTaskCount);
   return (
     result.success === true &&
+    result.paymentConfirmationStatus === 'captured' &&
+    typeof result.bookingOrderId === 'string' &&
+    (!expectedBookingOrderId || result.bookingOrderId === expectedBookingOrderId) &&
+    Number.isSafeInteger(expectedBookingLines) &&
+    expectedBookingLines >= 0 &&
+    Number.isSafeInteger(requiredTaskCount) &&
+    requiredTaskCount >= 0 &&
+    Number.isSafeInteger(deferredLineCount) &&
+    deferredLineCount >= 0 &&
+    requiredTaskCount + deferredLineCount === expectedBookingLines &&
+    Number.isSafeInteger(materializedTaskCount) &&
+    materializedTaskCount === requiredTaskCount &&
+    Array.isArray(result.taskIds) &&
+    result.taskIds.length === materializedTaskCount &&
+    Array.isArray(result.taskLines) &&
+    result.taskLines.length >= materializedTaskCount &&
     Array.isArray(result.tasks) &&
-    result.tasks.length > 0
+    result.tasks.length === materializedTaskCount &&
+    result.allRequiredLinesMaterialized === true
   );
 }
 
@@ -82,15 +123,12 @@ async function processCallbackJob(jobId: string): Promise<void> {
 
   try {
     const result = await TaskServiceClient.notifyBookingPaymentCaptured(payload);
-    if (!isConfirmedTaskServiceCaptureResult(result)) {
+    if (!isConfirmedTaskServiceCaptureResult(result, payload.bookingOrderId)) {
       throw new Error(result.error || 'Task service did not confirm booking materialization');
     }
 
-    if (Array.isArray(result.tasks) && result.tasks.length > 0) {
-      const firstTask = result.tasks[0] as Record<string, unknown> | string;
-      const resolvedTaskId = String(
-        (typeof firstTask === 'object' && firstTask ? firstTask._id || firstTask.id : firstTask) || '',
-      ).trim();
+    if (result.taskIds?.length) {
+      const resolvedTaskId = result.taskIds[0].trim();
       const escrow = await prisma.escrow.findUnique({
         where: { escrowId: payload.escrowId },
       });
@@ -103,14 +141,20 @@ async function processCallbackJob(jobId: string): Promise<void> {
         const oldLineItems = Array.isArray(oldMetadata.bookNowLineItems)
           ? oldMetadata.bookNowLineItems
           : [];
+        const tasksByLineIndex = new Map(
+          (result.taskLines || []).map((line) => [line.checkoutLineIndex, line.taskId]),
+        );
+        const usePositionalLineIndexes =
+          result.deferredLineCount === 0 &&
+          oldLineItems.length === result.taskLines?.length;
         const updatedLineItems = oldLineItems.map((item, index) => {
           const row = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
-          const materializedTask = result.tasks?.[index] as Record<string, unknown> | string | undefined;
-          const lineTaskId = String(
-            (typeof materializedTask === 'object' && materializedTask
-              ? materializedTask._id || materializedTask.id
-              : materializedTask) || '',
-          ).trim();
+          const checkoutLineIndex = Number.isSafeInteger(row.checkoutLineIndex)
+            ? Number(row.checkoutLineIndex)
+            : usePositionalLineIndexes
+              ? index
+              : -1;
+          const lineTaskId = String(tasksByLineIndex.get(checkoutLineIndex) || '').trim();
           return lineTaskId && lineTaskId !== payload.taskId ? { ...row, taskId: lineTaskId } : row;
         });
 
@@ -148,7 +192,10 @@ async function processCallbackJob(jobId: string): Promise<void> {
     const { status, message } = errorDetails(error);
     const latestJob = await prisma.jobQueue.findUnique({ where: { jobId } });
     const attemptCount = latestJob?.attemptCount ?? MAX_ATTEMPTS;
-    const permanent = status >= 400 && status < 500 && status !== 409 && status !== 429;
+    const permanent =
+      status >= 400 &&
+      status < 500 &&
+      ![408, 409, 425, 429].includes(status);
     if (permanent || attemptCount >= (latestJob?.maxAttempts ?? MAX_ATTEMPTS)) {
       await prisma.jobQueue.update({
         where: { jobId },
@@ -188,36 +235,51 @@ export async function enqueueBookNowPaymentCapturedCallback(
   params: CallbackParams,
 ): Promise<void> {
   const jobId = callbackJobId(params.escrowId);
-  const job = await prisma.jobQueue.upsert({
+  let job = await prisma.jobQueue.findUnique({ where: { jobId } });
+  if (!job) {
+    try {
+      job = await prisma.jobQueue.create({
+        data: {
+          jobId,
+          jobType: JOB_TYPE,
+          entityType: 'escrow',
+          entityId: params.escrowId,
+          payload: params as Prisma.InputJsonValue,
+          status: 'pending',
+          maxAttempts: MAX_ATTEMPTS,
+          nextRetryAt: new Date(),
+          priority: 10,
+        },
+      });
+    } catch (error) {
+      if (
+        typeof error !== 'object' ||
+        error === null ||
+        !('code' in error) ||
+        error.code !== 'P2002'
+      ) {
+        throw error;
+      }
+      job = await prisma.jobQueue.findUnique({ where: { jobId } });
+    }
+  }
+  if (!job) throw new Error('Book Now payment callback job could not be persisted');
+  if (job.status === 'completed' || job.status === 'failed') return;
+
+  const existingPayload =
+    job.payload && typeof job.payload === 'object' && !Array.isArray(job.payload)
+      ? (job.payload as Record<string, unknown>)
+      : {};
+  const reconciliationAttemptCount =
+    Number(existingPayload.reconciliationAttemptCount) || 0;
+  await prisma.jobQueue.update({
     where: { jobId },
-    create: {
-      jobId,
-      jobType: JOB_TYPE,
-      entityType: 'escrow',
-      entityId: params.escrowId,
-      payload: params as Prisma.InputJsonValue,
-      status: 'pending',
-      maxAttempts: MAX_ATTEMPTS,
-      nextRetryAt: new Date(),
-      priority: 10,
-    },
-    update: {
-      payload: params as Prisma.InputJsonValue,
+    data: {
+      payload: { ...existingPayload, ...params, reconciliationAttemptCount } as Prisma.InputJsonValue,
     },
   });
-  if (job.status === 'completed' || job.status === 'failed') {
-    await prisma.jobQueue.updateMany({
-      where: { jobId, status: job.status },
-      data: {
-        payload: params as Prisma.InputJsonValue,
-        status: 'pending',
-        attemptCount: 0,
-        lastError: null,
-        nextRetryAt: new Date(),
-        completedAt: null,
-      },
-    });
-  }
+  if (job.status !== 'pending') return;
+
   void processCallbackJob(jobId).catch((error) => {
     logger.error('Book Now payment callback worker failed unexpectedly', {
       jobId,
@@ -227,39 +289,96 @@ export async function enqueueBookNowPaymentCapturedCallback(
 }
 
 const MAX_RECONCILIATION_ATTEMPTS = 3;
+const RECONCILIATION_CURSOR_KEY = 'book_now_payment_callback_reconciliation_cursor';
 
 export async function reconcileCapturedBookNowCallbacks(limit = 50): Promise<{
   scanned: number;
   enqueued: number;
   retried: number;
   exhausted: number;
+  financialErrors: number;
 }> {
   const boundedLimit =
     Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 250) : 50;
+  const checkpoint = await prisma.systemConfig.findUnique({
+    where: { configKey: RECONCILIATION_CURSOR_KEY },
+    select: { configValue: true },
+  });
+  const checkpointValue =
+    checkpoint?.configValue &&
+    typeof checkpoint.configValue === 'object' &&
+    !Array.isArray(checkpoint.configValue)
+      ? (checkpoint.configValue as Record<string, unknown>)
+      : {};
+  const cursorCreatedAt = new Date(String(checkpointValue.createdAt || ''));
+  const cursorId = String(checkpointValue.id || '');
+  const hasCursor = Number.isFinite(cursorCreatedAt.getTime()) && Boolean(cursorId);
   const escrows = await prisma.escrow.findMany({
     where: {
       paymentStatus: 'captured',
       status: 'held',
-      bookingOrderId: { not: null },
+      OR: [
+        { bookingOrderId: { not: null } },
+        { taskId: { startsWith: 'booknow-pending-' } },
+      ],
+      ...(hasCursor
+        ? {
+            OR: [
+              { createdAt: { gt: cursorCreatedAt } },
+              { createdAt: cursorCreatedAt, id: { gt: cursorId } },
+            ],
+          }
+        : {}),
     },
-    orderBy: { updatedAt: 'asc' },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     take: boundedLimit,
   });
 
   let enqueued = 0;
   let retried = 0;
   let exhausted = 0;
-  for (const escrow of escrows) {
-    const bookingOrderId = String(escrow.bookingOrderId || '').trim();
-    if (!bookingOrderId) continue;
+  let financialErrors = 0;
+  for (const candidate of escrows) {
+    let escrow = candidate;
+    try {
+      const repaired = await repairCapturedPaymentRecords(escrow);
+      escrow = repaired.escrow;
+    } catch (error) {
+      financialErrors += 1;
+      logger.error('[BookNowCallbackReconciliation] Captured payment records need repair', {
+        escrowId: candidate.escrowId,
+        razorpayOrderId: candidate.razorpayOrderId,
+        bookingOrderId: candidate.bookingOrderId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      continue;
+    }
+
+    const metadata =
+      escrow.metadata && typeof escrow.metadata === 'object' && !Array.isArray(escrow.metadata)
+        ? (escrow.metadata as Record<string, unknown>)
+        : {};
+    const bookingOrderId = String(
+      escrow.bookingOrderId ||
+        metadata.bookingOrderId ||
+        (escrow.taskId.startsWith('booknow-pending-')
+          ? escrow.taskId.slice('booknow-pending-'.length)
+          : ''),
+    ).trim();
+    if (!bookingOrderId) {
+      financialErrors += 1;
+      logger.error('[BookNowCallbackReconciliation] Captured Book Now escrow has no booking linkage', {
+        escrowId: escrow.escrowId,
+        razorpayOrderId: escrow.razorpayOrderId,
+      });
+      continue;
+    }
     const params: CallbackParams = {
       bookingOrderId,
       escrowId: escrow.escrowId,
       razorpayOrderId: escrow.razorpayOrderId,
       taskId: escrow.taskId,
-      ...(escrow.razorpayPaymentId
-        ? { razorpayPaymentId: escrow.razorpayPaymentId }
-        : {}),
+      ...(escrow.razorpayPaymentId ? { razorpayPaymentId: escrow.razorpayPaymentId } : {}),
     };
     const jobId = callbackJobId(escrow.escrowId);
     const job = await prisma.jobQueue.findUnique({ where: { jobId } });
@@ -309,7 +428,25 @@ export async function reconcileCapturedBookNowCallbacks(limit = 50): Promise<{
     }
   }
 
-  return { scanned: escrows.length, enqueued, retried, exhausted };
+  const nextCursor =
+    escrows.length === boundedLimit
+      ? {
+          createdAt: escrows[escrows.length - 1].createdAt.toISOString(),
+          id: escrows[escrows.length - 1].id,
+        }
+      : {};
+  await prisma.systemConfig.upsert({
+    where: { configKey: RECONCILIATION_CURSOR_KEY },
+    create: {
+      configKey: RECONCILIATION_CURSOR_KEY,
+      configValue: nextCursor as Prisma.InputJsonValue,
+      description: 'Cursor for paginated Book Now payment callback reconciliation',
+      category: 'reconciliation',
+    },
+    update: { configValue: nextCursor as Prisma.InputJsonValue },
+  });
+
+  return { scanned: escrows.length, enqueued, retried, exhausted, financialErrors };
 }
 
 let workerTimer: ReturnType<typeof setInterval> | null = null;
@@ -322,19 +459,29 @@ export function startBookNowPaymentCallbackWorker(): void {
     workerRunning = true;
     void (async () => {
       try {
-        const dueJobs = await prisma.jobQueue.findMany({
-          where: {
-            jobType: JOB_TYPE,
-            OR: [
-              { status: 'pending', nextRetryAt: { lte: new Date() } },
-              { status: 'processing', updatedAt: { lt: new Date(Date.now() - CLAIM_STALE_MS) } },
-            ],
-          },
-          orderBy: [{ priority: 'desc' }, { nextRetryAt: 'asc' }],
-          take: 25,
-          select: { jobId: true },
-        });
-        await Promise.all(dueJobs.map(({ jobId }) => processCallbackJob(jobId)));
+        const pollDueJobs = async () => {
+          const dueJobs = await prisma.jobQueue.findMany({
+            where: {
+              jobType: JOB_TYPE,
+              OR: [
+                { status: 'pending', nextRetryAt: { lte: new Date() } },
+                { status: 'processing', updatedAt: { lt: new Date(Date.now() - CLAIM_STALE_MS) } },
+              ],
+            },
+            orderBy: [{ priority: 'desc' }, { nextRetryAt: 'asc' }],
+            take: 25,
+            select: { jobId: true },
+          });
+          await Promise.all(dueJobs.map(({ jobId }) => processCallbackJob(jobId)));
+        };
+        const useDevelopmentDatabase = ['true', '1'].includes(
+          String(process.env.USE_DEV_POSTGRES || '').toLowerCase(),
+        );
+        if (useDevelopmentDatabase) {
+          await runWithPaymentDatabase('development', 'test', undefined, pollDueJobs);
+        } else {
+          await pollDueJobs();
+        }
       } catch (error) {
         logger.error('Book Now payment callback queue poll failed', {
           error: error instanceof Error ? error.message : String(error),

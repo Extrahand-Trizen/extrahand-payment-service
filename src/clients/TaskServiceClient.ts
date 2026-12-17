@@ -2,6 +2,25 @@ import axios, { AxiosError } from 'axios';
 import { validateEnv } from '../config/env';
 import logger from '../config/logger';
 
+export type BookingPaymentCaptureResult = {
+  success: boolean;
+  bookingOrderId?: string;
+  paymentConfirmationStatus?: string;
+  expectedBookingLines?: number;
+  requiredTaskCount?: number;
+  deferredLineCount?: number;
+  materializedTaskCount?: number;
+  allRequiredLinesMaterialized?: boolean;
+  taskIds?: string[];
+  taskLines?: Array<{
+    checkoutLineIndex: number;
+    bookingItemId: string;
+    taskId: string;
+  }>;
+  tasks?: unknown[];
+  error?: string;
+};
+
 export class TaskServiceClient {
   private static baseURL(): string {
     return process.env.TASK_SERVICE_URL || 'http://localhost:4002';
@@ -22,7 +41,7 @@ export class TaskServiceClient {
     razorpayOrderId: string;
     taskId: string;
     razorpayPaymentId?: string;
-  }): Promise<{ success: boolean; tasks?: any[]; order?: any; error?: string }> {
+  }): Promise<BookingPaymentCaptureResult> {
     try {
       const response = await axios.post(
         `${this.baseURL()}/api/v1/bookings/internal/payment-captured`,
@@ -30,24 +49,31 @@ export class TaskServiceClient {
         { headers: this.headers(), timeout: 15000 }
       );
 
-      const materializedTasks = response.data?.data?.tasks;
-      if (
-        response.status >= 200 &&
-        response.status < 300 &&
-        response.data?.success === true &&
-        Array.isArray(materializedTasks) &&
-        materializedTasks.length > 0
-      ) {
-        return {
-          success: true,
-          tasks: materializedTasks,
-          order: response.data?.data?.order,
-        };
-      }
-
+      const data = response.data?.data;
       return {
-        success: false,
-        error: response.data?.error || 'Failed to notify task service payment captured',
+        success: response.status >= 200 && response.status < 300 && response.data?.success === true,
+        bookingOrderId: typeof data?.bookingOrderId === 'string' ? data.bookingOrderId : undefined,
+        paymentConfirmationStatus:
+          typeof data?.paymentConfirmationStatus === 'string'
+            ? data.paymentConfirmationStatus
+            : undefined,
+        expectedBookingLines: Number.isSafeInteger(data?.expectedBookingLines)
+          ? data.expectedBookingLines
+          : undefined,
+        requiredTaskCount: Number.isSafeInteger(data?.requiredTaskCount)
+          ? data.requiredTaskCount
+          : undefined,
+        deferredLineCount: Number.isSafeInteger(data?.deferredLineCount)
+          ? data.deferredLineCount
+          : undefined,
+        materializedTaskCount: Number.isSafeInteger(data?.materializedTaskCount)
+          ? data.materializedTaskCount
+          : undefined,
+        allRequiredLinesMaterialized: data?.allRequiredLinesMaterialized === true,
+        taskIds: Array.isArray(data?.taskIds) ? data.taskIds : undefined,
+        taskLines: Array.isArray(data?.taskLines) ? data.taskLines : undefined,
+        tasks: Array.isArray(data?.tasks) ? data.tasks : undefined,
+        error: response.data?.error,
       };
     } catch (err) {
       const axiosErr = err as AxiosError;

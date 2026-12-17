@@ -96,6 +96,13 @@ router.get(
   withPaymentDatabaseForExistingPayment(asyncHandler(EscrowController.getEscrowByBookingOrderId)),
 );
 
+router.post(
+  '/booking-order/:bookingOrderId/abandon',
+  withPaymentDatabaseForExistingPayment(
+    asyncHandler(EscrowController.verifyUnpaidBookingAbandonment),
+  ),
+);
+
 /**
  * GET /api/v1/escrow/task/:taskId/deletion-safety
  * Financial footprint for hard/soft delete decisions (service-to-service).

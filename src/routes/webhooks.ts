@@ -38,8 +38,9 @@ function verifyWebhookSignature(
       .createHmac('sha256', secret)
       .update(payload)
       .digest('hex');
-
-    return expectedSignature === signature;
+    const expected = Buffer.from(expectedSignature, 'hex');
+    const received = Buffer.from(signature, 'hex');
+    return expected.length === received.length && crypto.timingSafeEqual(expected, received);
   } catch (error) {
     logger.error('Error verifying webhook signature:', error);
     return false;
@@ -252,18 +253,24 @@ async function handlePaymentCaptured(
     const webhookPayment = payload.payment?.entity;
     const webhookOrder = payload.order?.entity;
 
-    if (!webhookPayment || !webhookOrder) {
+    if (!webhookPayment) {
       throw new Error('Invalid payment.captured payload');
     }
     const paymentId = String(webhookPayment.id || '').trim();
-    const orderId = String(webhookOrder.id || '').trim();
+    const orderId = String(webhookPayment.order_id || webhookOrder?.id || '').trim();
     if (!paymentId || !orderId) {
       throw new Error('Invalid payment.captured identifiers');
+    }
+    if (webhookOrder?.id && String(webhookOrder.id).trim() !== orderId) {
+      throw new Error('Webhook payment and order identifiers do not match');
     }
 
     const paymentResult = await getPaymentDetails(paymentId, paymentEnvironment);
     if (!paymentResult.success) {
       throw new Error(paymentResult.error || 'Could not verify Razorpay payment');
+    }
+    if (String(paymentResult.payment?.order_id || '').trim() !== orderId) {
+      throw new Error('Verified Razorpay payment belongs to a different order');
     }
     const orderResult = await getOrderDetails(orderId, paymentEnvironment);
     if (!orderResult.success || !orderResult.order) {

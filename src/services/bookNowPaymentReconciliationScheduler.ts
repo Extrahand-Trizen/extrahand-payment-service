@@ -1,7 +1,12 @@
 import cron from 'node-cron';
 import logger from '../config/logger';
 import { isPostgresConnected } from '../config/database';
+import { runWithPaymentDatabase } from '../config/prisma';
 import { reconcileCapturedBookNowCallbacks } from './bookNowPaymentCallbackQueue';
+import {
+  pendingBookNowPaymentRecoveryEnabled,
+  reconcilePendingBookNowPayments,
+} from './bookNowPendingPaymentRecovery';
 
 let running = false;
 let task: ReturnType<typeof cron.schedule> | null = null;
@@ -26,6 +31,10 @@ export async function runBookNowPaymentReconciliationOnce(): Promise<{
     enqueued: number;
     retried: number;
     exhausted: number;
+    financialErrors: number;
+    pendingScanned?: number;
+    verifiedCaptured?: number;
+    verificationErrors?: number;
   };
   error?: string;
 }> {
@@ -34,10 +43,49 @@ export async function runBookNowPaymentReconciliationOnce(): Promise<{
   running = true;
   try {
     const reconciled = await reconcileCapturedBookNowCallbacks(50);
-    if (reconciled.enqueued || reconciled.retried || reconciled.exhausted) {
-      logger.warn('[BookNowPaymentReconciliation] Run complete', reconciled);
+    let pendingRecovery:
+      | Awaited<ReturnType<typeof reconcilePendingBookNowPayments>>
+      | undefined;
+    if (pendingBookNowPaymentRecoveryEnabled()) {
+      const useDevelopmentDatabase = ['true', '1'].includes(
+        String(process.env.USE_DEV_POSTGRES || '').toLowerCase(),
+      );
+      pendingRecovery = await runWithPaymentDatabase(
+        useDevelopmentDatabase ? 'development' : 'production',
+        useDevelopmentDatabase ? 'test' : 'live',
+        undefined,
+        () => reconcilePendingBookNowPayments(10),
+      );
     }
-    return { skipped: false, reconciled };
+    if (
+      reconciled.enqueued ||
+      reconciled.retried ||
+      reconciled.exhausted ||
+      reconciled.financialErrors ||
+      pendingRecovery?.verifiedCaptured ||
+      pendingRecovery?.errors
+    ) {
+      logger.warn('[BookNowPaymentReconciliation] Run complete', {
+        ...reconciled,
+        pendingRecovery,
+      });
+    }
+    if (pendingRecovery?.scanned) {
+      logger.info('[BookNowPendingPaymentRecovery] Scan complete', {
+        scanned: pendingRecovery.scanned,
+        verifiedCaptured: pendingRecovery.verifiedCaptured,
+        errors: pendingRecovery.errors,
+      });
+    }
+    return {
+      skipped: false,
+      reconciled: {
+        ...reconciled,
+        pendingScanned: pendingRecovery?.scanned || 0,
+        verifiedCaptured: pendingRecovery?.verifiedCaptured || 0,
+        verificationErrors: pendingRecovery?.errors || 0,
+      },
+    };
   } catch (error: any) {
     logger.error('[BookNowPaymentReconciliation] Run failed', {
       error: error?.message || String(error),
@@ -56,7 +104,7 @@ export function startBookNowPaymentReconciliationScheduler(): void {
     return;
   }
   if (task) return;
-  const minutes = intervalMinutes();
+  const minutes = pendingBookNowPaymentRecoveryEnabled() ? 1 : intervalMinutes();
   task = cron.schedule(`*/${minutes} * * * *`, () => {
     void runBookNowPaymentReconciliationOnce();
   });

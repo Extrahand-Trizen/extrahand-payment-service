@@ -14,7 +14,11 @@ import {
 } from '../utils/operationsBookingEscrowValidation';
 // PaymentTransaction model removed - using Postgres Ledger instead
 import { createOrder, getOrderDetails, getPaymentDetails } from './paymentService';
-import { resolvePaymentEnvironment } from '../config/paymentEnvironment';
+import {
+  getPaymentClient,
+  normalizePaymentEnvironment,
+  resolvePaymentEnvironment,
+} from '../config/paymentEnvironment';
 import { sanitizeRazorpayOrderData, sanitizeRazorpayData, sanitizeRazorpayPaymentData } from '../utils/paymentSanitizer';
 import { getPostgresPoolStats, prisma, prismaDev } from '../config/prisma';
 import { CategoryFeeMode, Prisma } from '@prisma/client';
@@ -25,6 +29,7 @@ import {
   resolveEscrowCategoryFeeConfigKey,
 } from './feeConfigService';
 import { createLedgerEntry, getEscrowBalance } from './ledgerService';
+import { ensureCapturedPaymentRecords } from './capturedPaymentRecordService';
 import { EmailServiceClient } from '../clients/EmailServiceClient';
 import { fireWhatsAppNotify } from '../clients/WhatsAppClient';
 import {
@@ -2084,7 +2089,7 @@ export async function updateEscrowOnPaymentCapture(
       recurringCaptureBound = binding.outcome === 'winner';
     }
 
-    // Idempotency: if this escrow is already captured for this payment, skip update and ledger
+    // Idempotency: repair the transaction, ledger, or callback if an earlier step failed.
     if (
       !recurringCaptureBound &&
       paymentStatus === 'captured' &&
@@ -2092,37 +2097,11 @@ export async function updateEscrowOnPaymentCapture(
       existingEscrow.razorpayPaymentId === razorpayPaymentId
     ) {
       if (razorpayPaymentId && razorpayPaymentId !== 'unknown') {
-        const paymentMethod =
-          sanitizedPaymentData &&
-          typeof (sanitizedPaymentData as Record<string, unknown>).method === 'string'
-            ? String((sanitizedPaymentData as Record<string, unknown>).method)
-            : null;
-        await prisma.transaction.upsert({
-          where: { razorpayPaymentId },
-          create: {
-            userId: existingEscrow.posterUid,
-            taskId: existingEscrow.taskId,
-            razorpayOrderId,
-            razorpayPaymentId,
-            amount: existingEscrow.amountInRupees,
-            currency: existingEscrow.currency || 'INR',
-            status: 'captured',
-            paymentMethod,
-            metadata: sanitizedPaymentData
-              ? { payment: sanitizedPaymentData as Prisma.InputJsonValue }
-              : undefined,
-          },
-          update: {
-            taskId: existingEscrow.taskId,
-            razorpayOrderId,
-            amount: existingEscrow.amountInRupees,
-            currency: existingEscrow.currency || 'INR',
-            status: 'captured',
-            paymentMethod: paymentMethod ?? undefined,
-            metadata: sanitizedPaymentData
-              ? { payment: sanitizedPaymentData as Prisma.InputJsonValue }
-              : undefined,
-          },
+        await ensureCapturedPaymentRecords({
+          escrow: existingEscrow,
+          razorpayOrderId,
+          razorpayPaymentId,
+          paymentData: sanitizedPaymentData as Record<string, unknown> | null,
         });
       }
       const bookingOrderId = resolveEscrowBookingOrderId(existingEscrow);
@@ -2232,10 +2211,6 @@ export async function updateEscrowOnPaymentCapture(
       razorpayPaymentId.trim().length > 0 &&
       razorpayPaymentId !== 'unknown';
 
-    const captureBalancePromise =
-      paymentStatus === 'captured'
-        ? getEscrowBalance(postgresEscrow.id)
-        : undefined;
     let paymentTransaction: { id: string } | null = null;
     if (shouldPersistTransaction) {
       const paymentMethod =
@@ -2271,18 +2246,25 @@ export async function updateEscrowOnPaymentCapture(
 
     let capturedBookingCallbackError: unknown;
     let capturedBookingCallbackPromise: Promise<void> | undefined;
+    let capturedBookingCallbackParams:
+      | {
+          bookingOrderId: string;
+          escrowId: string;
+          razorpayOrderId: string;
+          taskId: string;
+          razorpayPaymentId: string;
+        }
+      | undefined;
     const capturedBookingOrderId =
       paymentStatus === 'captured' ? resolveEscrowBookingOrderId(postgresEscrow) : null;
     if (capturedBookingOrderId) {
-      capturedBookingCallbackPromise = enqueueBookNowPaymentCapturedCallback({
+      capturedBookingCallbackParams = {
         bookingOrderId: capturedBookingOrderId,
         escrowId: postgresEscrow.escrowId,
         razorpayOrderId,
         taskId: postgresEscrow.taskId,
         razorpayPaymentId,
-      }).catch((error: unknown) => {
-        capturedBookingCallbackError = error;
-      });
+      };
     }
 
     // Create ledger entry for payment capture
@@ -2296,31 +2278,21 @@ export async function updateEscrowOnPaymentCapture(
         }
       }
 
-      // Get current balance (using Postgres escrow ID)
-      const balanceResult = await captureBalancePromise;
-      if (!balanceResult) {
-        throw new Error('Could not calculate the escrow balance for payment capture');
+      if (!paymentTransaction?.id) {
+        throw new Error('Payment transaction was not persisted for captured escrow');
       }
-      const currentBalance = balanceResult.balance || new Prisma.Decimal('0.00');
-
-      // Create ledger entry for payment capture
-      const ledgerResult = await createLedgerEntry({
-        escrowId: postgresEscrow.id,
-        paymentTransactionId: paymentTransaction?.id,
-        type: 'payment',
-        amount: updatedEscrow.amountInRupees,
-        balanceBefore: currentBalance,
-        balanceAfter: updatedEscrow.amountInRupees, // Balance after payment capture
-        description: `Payment captured for escrow ${postgresEscrow.escrowId}`,
-        metadata: {
-          razorpayPaymentId,
-          razorpayOrderId,
-          escrowId: postgresEscrow.escrowId,
-        },
+      await ensureCapturedPaymentRecords({
+        escrow: updatedEscrow,
+        razorpayOrderId,
+        razorpayPaymentId,
+        paymentData: sanitizedPaymentData as Record<string, unknown> | null,
       });
-
-      if (paymentTransaction?.id && ledgerResult.success && ledgerResult.ledger?.id) {
-        // Transaction is linked from Ledger side via paymentTransactionId
+      if (capturedBookingCallbackParams) {
+        capturedBookingCallbackPromise = enqueueBookNowPaymentCapturedCallback(
+          capturedBookingCallbackParams,
+        ).catch((error: unknown) => {
+          capturedBookingCallbackError = error;
+        });
       }
 
       // Update UserPaymentProfile cache for poster (payment made)
@@ -2717,6 +2689,119 @@ export async function getEscrowByBookingOrderId(bookingOrderId: string): Promise
     logger.error('❌ Error getting escrow by booking order ID:', error);
     return null;
   }
+}
+
+export async function verifyAndMarkUnpaidBookingAbandoned(params: {
+  bookingOrderId: string;
+  posterUid: string;
+}): Promise<{ success: boolean; canAbandon: boolean; escrow?: any; error?: string }> {
+  const bookingOrderId = String(params.bookingOrderId || '').trim();
+  const posterUid = String(params.posterUid || '').trim();
+  if (!bookingOrderId || !posterUid) {
+    return { success: false, canAbandon: false, error: 'Booking order and customer are required' };
+  }
+  if (!(await ensurePostgresReady())) {
+    return { success: false, canAbandon: false, error: 'Postgres not connected' };
+  }
+
+  const escrow = await findEscrowByBookingOrderId(bookingOrderId);
+  if (!escrow || escrow.posterUid !== posterUid) {
+    return { success: false, canAbandon: false, error: 'Booking payment was not found' };
+  }
+  const razorpayOrderId = String(escrow.razorpayOrderId || '').trim();
+  if (!razorpayOrderId) {
+    return { success: false, canAbandon: false, error: 'Razorpay order is unavailable' };
+  }
+
+  const metadata =
+    escrow.metadata && typeof escrow.metadata === 'object' && !Array.isArray(escrow.metadata)
+      ? (escrow.metadata as Record<string, unknown>)
+      : {};
+  const environmentRow = await prisma.paymentOrderEnvironment.findUnique({
+    where: { razorpayOrderId },
+    select: { paymentEnvironment: true },
+  });
+  const paymentEnvironment = normalizePaymentEnvironment(
+    environmentRow?.paymentEnvironment || metadata.paymentEnvironment,
+  );
+  const [orderResult, paymentsResult] = await Promise.all([
+    getOrderDetails(razorpayOrderId, paymentEnvironment),
+    getPaymentClient(paymentEnvironment).orders.fetchPayments(razorpayOrderId),
+  ]);
+  if (!orderResult.success || !orderResult.order) {
+    return {
+      success: false,
+      canAbandon: false,
+      error: orderResult.error || 'Razorpay order could not be verified',
+    };
+  }
+
+  const razorpayOrder = orderResult.order as Record<string, unknown>;
+  if (
+    String(razorpayOrder.id || '').trim() !== razorpayOrderId ||
+    String(razorpayOrder.currency || '').toUpperCase() !== 'INR' ||
+    Number(razorpayOrder.amount) !== Number(escrow.amount)
+  ) {
+    return { success: false, canAbandon: false, error: 'Razorpay order does not match the booking payment' };
+  }
+
+  const paymentItems = Array.isArray(paymentsResult?.items) ? paymentsResult.items : [];
+  const hasCapturedOrAuthorizedPayment =
+    String(razorpayOrder.status || '').toLowerCase() === 'paid' ||
+    Number(razorpayOrder.amount_paid || 0) > 0 ||
+    paymentItems.some((payment) => {
+      const status = String(payment.status || '').toLowerCase();
+      return status === 'captured' || status === 'authorized' || payment.captured === true;
+    });
+  if (hasCapturedOrAuthorizedPayment) {
+    const latest = await prisma.escrow.findUnique({ where: { id: escrow.id } });
+    return {
+      success: true,
+      canAbandon: false,
+      escrow: latest ? await convertPostgresEscrowToFrontendFormat(latest) : undefined,
+    };
+  }
+
+  const latest = await prisma.escrow.findUnique({ where: { id: escrow.id } });
+  if (!latest || latest.paymentStatus === 'captured' || latest.status === 'held') {
+    return {
+      success: true,
+      canAbandon: false,
+      escrow: latest ? await convertPostgresEscrowToFrontendFormat(latest) : undefined,
+    };
+  }
+  if (
+    !['pending', 'failed'].includes(String(latest.paymentStatus || '').toLowerCase()) ||
+    !['pending', 'cancelled'].includes(String(latest.status || '').toLowerCase())
+  ) {
+    return {
+      success: true,
+      canAbandon: false,
+      escrow: await convertPostgresEscrowToFrontendFormat(latest),
+    };
+  }
+
+  const updated = await prisma.escrow.updateMany({
+    where: {
+      id: latest.id,
+      status: latest.status,
+      paymentStatus: latest.paymentStatus,
+    },
+    data: { status: 'cancelled', paymentStatus: 'failed' },
+  });
+  const current = await prisma.escrow.findUnique({ where: { id: latest.id } });
+  const canAbandon = updated.count === 1 && current?.status === 'cancelled' &&
+    current.paymentStatus === 'failed';
+  logger.info('Verified unpaid Book Now cancellation state', {
+    bookingOrderId,
+    escrowId: escrow.escrowId,
+    canAbandon,
+  });
+  return {
+    success: true,
+    canAbandon,
+    escrow: current ? await convertPostgresEscrowToFrontendFormat(current) : undefined,
+  };
 }
 
 export async function getEscrowByRazorpayPaymentId(

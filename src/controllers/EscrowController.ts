@@ -14,6 +14,7 @@ import {
   getEscrowByTaskId,
   getEscrowByTaskIdAndVisitId,
   getEscrowByBookingOrderId,
+  verifyAndMarkUnpaidBookingAbandoned,
   releaseEscrow,
   updateEscrowAutoRelease,
   convertPostgresEscrowToFrontendFormat,
@@ -23,7 +24,13 @@ import {
   withRecurringVisitOrderLock,
 } from '../services/recurringVisitOrderService';
 import { getTaskDeletionSafety } from '../services/deletionSafetyService';
-import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../errors/AppError';
+import {
+  BadRequestError,
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  ServiceUnavailableError,
+} from '../errors/AppError';
 import { TaskServiceClient } from '../clients/TaskServiceClient';
 import { calculatePosterFees } from '../services/feeCalculationService';
 import { pickCategoryFeeConfigKey } from '../services/feeConfigService';
@@ -600,10 +607,27 @@ export class EscrowController {
     if (!escrow) {
       throw new NotFoundError('Escrow not found for this booking order');
     }
-
     res.json({
       success: true,
       escrow,
+    });
+  }
+
+  static async verifyUnpaidBookingAbandonment(req: Request, res: Response): Promise<void> {
+    if (String(req.headers['x-service-name'] || '') !== 'task-service') {
+      throw new ForbiddenError('Unpaid booking cancellation can only be verified by task service');
+    }
+    const result = await verifyAndMarkUnpaidBookingAbandoned({
+      bookingOrderId: String(req.params.bookingOrderId || ''),
+      posterUid: String(req.body?.posterUid || req.headers['x-user-id'] || ''),
+    });
+    if (!result.success) {
+      throw new ServiceUnavailableError(result.error || 'Payment state could not be verified');
+    }
+    res.json({
+      success: true,
+      canAbandon: result.canAbandon,
+      escrow: result.escrow,
     });
   }
 

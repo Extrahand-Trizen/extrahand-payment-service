@@ -1,7 +1,8 @@
-import axios from 'axios';
+import axios, { AxiosResponse } from 'axios';
 import crypto from 'crypto';
 import { validateEnv } from '../config/env';
 import logger from '../config/logger';
+import { redactSensitiveLogValues } from '../utils/logRedaction';
 
 /** Razorpay Contacts API expects E.164; Indian numbers often arrive as 10 digits without +91 */
 export function normalizeIndianPhoneForRazorpay(input?: string): string | undefined {
@@ -65,6 +66,92 @@ type RazorpayXAuth = {
   accountNumber: string;
 };
 
+function getRequestId(headers?: Record<string, unknown>): string | undefined {
+  const value = headers?.['x-razorpay-request-id'] ?? headers?.['x-request-id'];
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value) && typeof value[0] === 'string') return value[0];
+  return undefined;
+}
+
+function getRazorpayErrorLogDetails(
+  error: unknown,
+  sensitiveValues: Array<string | undefined>,
+): {
+  httpStatus?: number;
+  razorpayErrorCode?: string;
+  errorDescription: string;
+  requestId?: string;
+} {
+  const axiosError = axios.isAxiosError(error) ? error : undefined;
+  const responseData = axiosError?.response?.data;
+  const data =
+    responseData && typeof responseData === 'object'
+      ? (responseData as Record<string, unknown>)
+      : undefined;
+  const razorpayError =
+    data?.error && typeof data.error === 'object'
+      ? (data.error as Record<string, unknown>)
+      : undefined;
+  const description =
+    (typeof razorpayError?.description === 'string' && razorpayError.description) ||
+    (typeof razorpayError?.reason === 'string' && razorpayError.reason) ||
+    (typeof data?.message === 'string' && data.message) ||
+    (error instanceof Error ? error.message : 'Unknown Razorpay error');
+
+  return {
+    httpStatus: axiosError?.response?.status,
+    razorpayErrorCode:
+      typeof razorpayError?.code === 'string' ? razorpayError.code : undefined,
+    errorDescription: redactSensitiveLogValues(description, sensitiveValues),
+    requestId: getRequestId(
+      axiosError?.response?.headers as Record<string, unknown> | undefined,
+    ),
+  };
+}
+
+async function sendRazorpayXRequest<T>(
+  operation: string,
+  url: string,
+  correlationId: string,
+  sensitiveValues: Array<string | undefined>,
+  execute: (auth: RazorpayXAuth) => Promise<AxiosResponse<T>>,
+): Promise<AxiosResponse<T>> {
+  const startedAt = Date.now();
+  const context = {
+    provider: 'razorpayx',
+    operation,
+    correlationId,
+    url,
+  };
+
+  logger.info('RazorpayX request initiated', {
+    ...context,
+    event: 'request_initiated',
+  });
+
+  try {
+    const response = await execute(getRazorpayXAuth());
+    logger.info('RazorpayX request succeeded', {
+      ...context,
+      event: 'request_succeeded',
+      httpStatus: response.status,
+      requestId: getRequestId(
+        response.headers as Record<string, unknown> | undefined,
+      ),
+      durationMs: Date.now() - startedAt,
+    });
+    return response;
+  } catch (error: unknown) {
+    logger.error('RazorpayX request failed', {
+      ...context,
+      event: 'request_failed',
+      ...getRazorpayErrorLogDetails(error, sensitiveValues),
+      durationMs: Date.now() - startedAt,
+    });
+    throw error;
+  }
+}
+
 function getRazorpayXAuth(options?: { usePaymentTestCredentials?: boolean }): RazorpayXAuth {
   const env = validateEnv();
 
@@ -89,9 +176,8 @@ export async function createRazorpayXContact(params: {
   email?: string;
   phone?: string;
   referenceId: string;
+  correlationId: string;
 }): Promise<{ id: string }> {
-  const auth = getRazorpayXAuth();
-
   const payload: Record<string, unknown> = {
     name: params.name,
     type: 'employee',
@@ -105,13 +191,20 @@ export async function createRazorpayXContact(params: {
   const phoneNorm = normalizeIndianPhoneForRazorpay(params.phone);
   if (phoneNorm) payload.contact = phoneNorm;
 
-  const response = await axios.post('https://api.razorpay.com/v1/contacts', payload, {
-    auth: {
-      username: auth.username,
-      password: auth.password,
-    },
-    timeout: 20000,
-  });
+  const response = await sendRazorpayXRequest(
+    'create_contact',
+    'https://api.razorpay.com/v1/contacts',
+    params.correlationId,
+    [params.name, params.email, params.phone, phoneNorm, params.referenceId],
+    (auth) =>
+      axios.post('https://api.razorpay.com/v1/contacts', payload, {
+        auth: {
+          username: auth.username,
+          password: auth.password,
+        },
+        timeout: 20000,
+      }),
+  );
 
   return { id: response.data.id };
 }
@@ -121,27 +214,33 @@ export async function createRazorpayXFundAccount(params: {
   accountHolderName: string;
   ifscCode: string;
   accountNumber: string;
+  correlationId: string;
 }): Promise<{ id: string }> {
-  const auth = getRazorpayXAuth();
-
-  const response = await axios.post(
+  const response = await sendRazorpayXRequest(
+    'create_fund_account',
     'https://api.razorpay.com/v1/fund_accounts',
-    {
-      contact_id: params.contactId,
-      account_type: 'bank_account',
-      bank_account: {
-        name: params.accountHolderName,
-        ifsc: params.ifscCode,
-        account_number: params.accountNumber,
-      },
-    },
-    {
-      auth: {
-        username: auth.username,
-        password: auth.password,
-      },
-      timeout: 20000,
-    }
+    params.correlationId,
+    [params.accountHolderName, params.ifscCode, params.accountNumber],
+    (auth) =>
+      axios.post(
+        'https://api.razorpay.com/v1/fund_accounts',
+        {
+          contact_id: params.contactId,
+          account_type: 'bank_account',
+          bank_account: {
+            name: params.accountHolderName,
+            ifsc: params.ifscCode,
+            account_number: params.accountNumber,
+          },
+        },
+        {
+          auth: {
+            username: auth.username,
+            password: auth.password,
+          },
+          timeout: 20000,
+        },
+      ),
   );
 
   return { id: response.data.id };

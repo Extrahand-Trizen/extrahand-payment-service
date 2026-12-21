@@ -1455,6 +1455,7 @@ export async function getCustomerRefunds(userIds: string[]): Promise<{
           status: refund.status,
           razorpayRefundStatus: refund.providerStatus,
           createdAt: refund.createdAt,
+          statusUpdatedAt: refund.providerStatus ? refund.updatedAt : null,
           processedAt: refund.providerProcessedAt,
           expectedCreditAt: refund.expectedDepositAt,
         })),

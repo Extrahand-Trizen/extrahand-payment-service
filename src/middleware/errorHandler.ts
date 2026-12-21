@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { AppError } from '../errors/AppError';
 import logger from '../config/logger';
+import { redactSensitiveLogValues } from '../utils/logRedaction';
 
 export function errorHandler(
   err: Error | AppError,
@@ -8,10 +9,26 @@ export function errorHandler(
   res: Response,
   _next: NextFunction
 ): void {
-  // Log error
+  const isBankAccountRequest = req.path.includes('/bank-accounts');
+  const sensitiveValues = isBankAccountRequest
+    ? [
+        req.body?.accountNumber,
+        req.body?.ifscCode,
+        req.body?.accountHolderName,
+        req.body?.email,
+        req.body?.phone,
+        req.body?.userId,
+      ]
+    : [];
+  const errorMessage = redactSensitiveLogValues(err.message, sensitiveValues);
+  const errorStack =
+    err.stack && isBankAccountRequest
+      ? redactSensitiveLogValues(err.stack, sensitiveValues)
+      : err.stack;
+
   logger.error('Error:', {
-    message: err.message,
-    stack: err.stack,
+    message: errorMessage,
+    stack: errorStack,
     url: req.url,
     method: req.method
   });

@@ -1,12 +1,15 @@
+import { randomUUID } from 'crypto';
 import { prisma } from '../config/prisma';
 import logger from '../config/logger';
 import {
   createRazorpayXContact,
   createRazorpayXFundAccount,
+  normalizeIndianPhoneForRazorpay,
   parseRazorpayApiError,
 } from './razorpayxService';
 import { buildEncryptedBankAccountPersistFields } from './bankAccountSecrets';
 import { maskAccountNumberForDisplay } from '../utils/bankFieldCrypto';
+import { redactSensitiveLogValues } from '../utils/logRedaction';
 
 export async function upsertTaskerBankAccount(params: {
   userId: string;
@@ -25,6 +28,25 @@ export async function upsertTaskerBankAccount(params: {
   error?: string;
   isRazorpayClientError?: boolean;
 }> {
+  const correlationId = randomUUID();
+  const startedAt = Date.now();
+  const sensitiveValues = [
+    params.userId,
+    params.accountNumber,
+    params.ifscCode,
+    params.ifscCode.toUpperCase(),
+    params.accountHolderName,
+    params.email,
+    params.phone,
+    normalizeIndianPhoneForRazorpay(params.phone),
+  ];
+
+  logger.info('Bank account addition started', {
+    operation: 'bank_account_addition',
+    event: 'started',
+    correlationId,
+  });
+
   try {
     const accountNumber = params.accountNumber.trim();
     const ifscCode = params.ifscCode.trim().toUpperCase();
@@ -39,6 +61,7 @@ export async function upsertTaskerBankAccount(params: {
       email: params.email,
       phone: params.phone,
       referenceId: params.userId,
+      correlationId,
     });
 
     const fund = await createRazorpayXFundAccount({
@@ -46,6 +69,7 @@ export async function upsertTaskerBankAccount(params: {
       accountHolderName,
       ifscCode,
       accountNumber,
+      correlationId,
     });
     const fundAccountId = fund.id;
 
@@ -85,6 +109,13 @@ export async function upsertTaskerBankAccount(params: {
       });
     }
 
+    logger.info('Bank account addition completed', {
+      operation: 'bank_account_addition',
+      event: 'completed',
+      correlationId,
+      durationMs: Date.now() - startedAt,
+    });
+
     return {
       success: true,
       bankAccountId: created.id,
@@ -99,10 +130,13 @@ export async function upsertTaskerBankAccount(params: {
       (error instanceof Error ? error.message : 'Failed to save bank account');
 
     logger.error('Error upserting bank account for payout', {
-      userId: params.userId,
-      error: message,
+      operation: 'bank_account_addition',
+      event: 'failed',
+      correlationId,
+      errorDescription: redactSensitiveLogValues(message, sensitiveValues),
       httpStatus: parsed.httpStatus,
       isRazorpayClientError: parsed.isClientError,
+      durationMs: Date.now() - startedAt,
     });
     return {
       success: false,

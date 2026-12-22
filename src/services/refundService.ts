@@ -28,6 +28,10 @@ import {
   withRecurringEscrowRefundLock,
 } from './recurringVisitRefundSync';
 import { getPaymentTimelineEvents } from './paymentTimelineService';
+import {
+  resolveCustomerRefundStatusMetadata,
+  sortCustomerRefundsByStatusUpdate,
+} from '../utils/customerRefundStatus';
 
 function generateRefundId(): string {
   return `refund_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
@@ -1206,6 +1210,13 @@ export async function getRefundStatus(
       timeline.push({ eventType: 'refund.created', occurredAt: refundCreatedAt });
     }
     const normalizedProviderStatus = String(providerStatus || '').toLowerCase();
+    const customerRefundStatus = resolveCustomerRefundStatusMetadata({
+      providerStatus,
+      providerProcessedAt: refund.providerProcessedAt,
+      settlementStatus: settlement.status,
+      settledAt: settlement.settledAt,
+      updatedAt: refund.updatedAt,
+    });
     const hasTerminalRefundEvent = timeline.some((event) =>
       ['refund.processed', 'refund.failed'].includes(event.eventType),
     );
@@ -1264,6 +1275,8 @@ export async function getRefundStatus(
         cancelledBy: refund.cancelledBy,
         status: providerStatus || refund.status,
         razorpayRefundStatus: providerStatus,
+        refundProcessedWebhook: customerRefundStatus.refundProcessedWebhook,
+        refundSettledInBank: customerRefundStatus.refundSettledInBank,
         razorpaySpeedProcessed:
           providerRefund?.speed_processed || providerRefund?.speed_requested || null,
         refundBankReference:
@@ -1436,29 +1449,31 @@ export async function getCustomerRefunds(userIds: string[]): Promise<{
 
     return {
       success: true,
-      refunds: Array.from(refundsById.values())
-        .sort(
-          (left, right) =>
-            right.refund.createdAt.getTime() - left.refund.createdAt.getTime(),
-        )
-        .map(({ refund, transactionAmount }) => ({
-          refundId: refund.refundId,
-          razorpayRefundId: refund.razorpayRefundId,
-          amount:
-            refund.escrow?.amountInRupees?.toString() ??
-            transactionAmount ??
-            '0.00',
-          refundAmount: refund.refundAmount.toString(),
-          cancellationFee: refund.cancellationFee?.toString(),
-          reason: refund.reason,
-          taskId: refund.taskId,
-          status: refund.status,
-          razorpayRefundStatus: refund.providerStatus,
-          createdAt: refund.createdAt,
-          statusUpdatedAt: refund.providerStatus ? refund.updatedAt : null,
-          processedAt: refund.providerProcessedAt,
-          expectedCreditAt: refund.expectedDepositAt,
-        })),
+      refunds: sortCustomerRefundsByStatusUpdate(
+        Array.from(refundsById.values()).map(({ refund, transactionAmount }) => {
+          const statusMetadata = resolveCustomerRefundStatusMetadata(refund);
+          return {
+            refundId: refund.refundId,
+            razorpayRefundId: refund.razorpayRefundId,
+            amount:
+              refund.escrow?.amountInRupees?.toString() ??
+              transactionAmount ??
+              '0.00',
+            refundAmount: refund.refundAmount.toString(),
+            cancellationFee: refund.cancellationFee?.toString(),
+            reason: refund.reason,
+            taskId: refund.taskId,
+            status: refund.status,
+            razorpayRefundStatus: refund.providerStatus,
+            refundProcessedWebhook: statusMetadata.refundProcessedWebhook,
+            refundSettledInBank: statusMetadata.refundSettledInBank,
+            createdAt: refund.createdAt,
+            statusUpdatedAt: statusMetadata.statusUpdatedAt,
+            processedAt: refund.providerProcessedAt,
+            expectedCreditAt: refund.expectedDepositAt,
+          };
+        }),
+      ),
     };
   } catch (error: any) {
     logger.error('Failed to get customer refunds:', error);

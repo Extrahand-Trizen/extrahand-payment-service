@@ -83,9 +83,6 @@ export class BankAccountController {
     });
 
     if (!result.success) {
-      if (result.isRazorpayClientError) {
-        throw new BadRequestError(result.error || 'Bank account could not be verified. Check details and try again.');
-      }
       throw new Error(result.error || 'Failed to save bank account');
     }
 
@@ -94,7 +91,7 @@ export class BankAccountController {
       data: {
         bankAccountId: result.bankAccountId,
         maskedAccountNumber: result.maskedAccountNumber,
-        fundAccountId: result.fundAccountId,
+        isVerified: result.isVerified,
       },
       message: 'Bank account saved successfully',
     });
